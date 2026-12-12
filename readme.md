@@ -1,28 +1,109 @@
-https://pixelpings.ffmuc.net/
+# Pixelpings experiments
 
-# Send an image
+[Pixelpings](https://pixelpings.ffmuc.net/) is a shared 1920x1080 canvas
+that you paint by pinging IPv6 addresses. Each address encodes a pixel's
+position and colour. Anyone watching the website sees the canvas change
+live.
 
-Pixelpings accepts IPv6 ping requests on a 1920x1080 canvas. Set the image's
-top-left position with `--x` and `--y`. `--width` and `--height` are optional;
-each defaults to the corresponding source-image dimension. `--scale` applies
-a percentage to those dimensions (100% is original size). Width and height are
-scaled independently, so choose values with the image's aspect ratio in mind.
-If the resulting image does not fit in the remaining canvas area, it is
-automatically scaled down proportionally and a warning is printed. Fully
-transparent pixels are skipped, leaving the canvas beneath them unchanged.
-Partially transparent pixels are sent as their RGB color because Pixelpings
-supports RGB, not alpha.
+This repository holds tools for painting the canvas, and three experiments
+that use it in other ways:
 
-## How it works
+1. [Measuring the server](#experiment-1-measuring-the-server): what limits
+   how fast the canvas can change.
+2. [Morse code over one pixel](#experiment-2-morse-code-over-one-pixel):
+   sending text by blinking a single pixel black and white.
+3. [Canvas activity heatmap](#experiment-3-canvas-activity-heatmap): which
+   parts of the canvas people paint, and which pixels stay quiet.
+
+## Contents
+
+| File | Purpose |
+|---|---|
+| `send_image.py` | Paint an image onto the canvas once. |
+| `keep_image.py` | Paint an image, then keep repainting pixels others change. |
+| `pixelmorsesender.py` | Send a message in Morse code over one pixel. |
+| `pixelmorsereceiver.py` | Watch one pixel and decode its Morse code. |
+| `pixelheatmap.py` | Record canvas activity, list quiet pixels, save a heatmap. |
+| `pixelMorse.md` | Specification of the Morse code signalling. |
+| `test_send_image.py` | Unit tests for `send_image.py`. |
+| `images/` | Example images. |
+| `LICENSE`, `license.md` | MIT License and a summary of it. |
+| `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
+
+## Requirements
+
+- IPv6 connectivity, to send pings. Watching the canvas works over IPv4 too.
+- `fping`, for every tool that sends pings.
+- Pillow, for `send_image.py`, `keep_image.py` and the tests. The Morse and
+  heatmap tools need only the Python standard library.
+
+On Debian/Ubuntu, install the dependencies with apt. This avoids installing
+Python packages into the externally managed system environment:
+
+```sh
+sudo apt install fping python3-pil
+```
+
+For a virtual environment instead, install `python3-full`, create the
+environment in this directory, then install `requirements.txt` inside it:
+
+```sh
+sudo apt install python3-full fping
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+Run the tests with `python3 -m unittest test_send_image`.
+
+## How painting works
+
+A pixel is painted by pinging an address under the Pixelpings prefix
+`2001:678:ed0:1225::/64`:
+
+```
+2001:678:ed0:1225:<x>:<y>:<RRGG>:<BB>00
+```
+
+`x` and `y` are zero-based decimal coordinates; red, green and blue are
+hexadecimal bytes. For example, `2001:678:ed0:1225:640:360:dc00:6700` paints
+pixel (640, 360) in the colour `#dc0067`. The server only has to see the
+ping; no reply is needed.
+
+The server publishes its settings at `/api/config` and streams every change
+to viewers at `/api/events`.
+
+## Sending an image
+
+`send_image.py` paints an image onto the canvas once:
+
+```sh
+python3 send_image.py images/baaa.png --x 100 --y 100
+```
+
+Set the image's top-left position with `--x` and `--y`. `--width` and
+`--height` are optional; each defaults to the corresponding source-image
+dimension. `--scale` applies a percentage to those dimensions (100% is
+original size). Width and height are scaled independently, so choose values
+with the image's aspect ratio in mind. If the resulting image does not fit
+in the remaining canvas area, it is automatically scaled down proportionally
+and a warning is printed. Fully transparent pixels are skipped, leaving the
+canvas beneath them unchanged. Partially transparent pixels are sent as
+their RGB colour because Pixelpings supports RGB, not alpha.
+
+To resize to 200x200 and send pixels in random order, add `--width 200
+--height 200 --fuzz`. To scale the source image to half size, use
+`--scale 50`.
+
+### How it works
 
 1. The script opens the image and determines its output dimensions. After
-   applying `--scale`, it proportionally reduces an oversized image to fit the
-   canvas area available from `--x` and `--y`.
+   applying `--scale`, it proportionally reduces an oversized image to fit
+   the canvas area available from `--x` and `--y`.
 2. Pillow converts the image to RGBA and resizes it with Lanczos resampling.
    The script skips pixels with an alpha value of zero. For partially
    transparent pixels, it sends the RGB values without applying alpha.
 3. Each remaining pixel becomes an IPv6 address containing the fixed
-   Pixelpings prefix, its zero-based canvas coordinates, and its RGB color
+   Pixelpings prefix, its zero-based canvas coordinates, and its RGB colour
    encoded as hexadecimal bytes.
 4. By default, pixels are processed row by row. With `--fuzz`, the script
    collects and shuffles all pixel addresses before sending them; this uses
@@ -30,48 +111,180 @@ supports RGB, not alpha.
 5. Addresses are submitted to `fping` in batches of up to 500. The progress
    bar advances after each batch and counts submitted pixel addresses, not
    successful echo replies. `fping` sends one IPv6 ping per address with a
-   10 ms interval and a 100 ms timeout.
+   10 ms interval and a 100 ms timeout, so at most 100 requests per second.
 
-On Debian/Ubuntu, install the runtime dependencies with apt (this avoids
-installing Python packages into the externally managed system environment):
+`fping` may report targets as unreachable if no echo reply arrives within
+its 100 ms timeout, even though the requests were submitted.
+
+### Keeping an image on the canvas
+
+Other people paint over your image. `keep_image.py` takes the same options
+as `send_image.py`. With `--canvas-url` it does not stop after sending:
+every `--interval` seconds (default 5) it downloads a snapshot of the whole
+canvas, compares it with the image and sends again every pixel that differs.
+Raise `--tolerance` if the snapshot is a lossy format such as JPEG. Stop it
+with Ctrl-C.
+
+The script prints a line only when something changes: when it repaints
+pixels, and once when the canvas matches the image again. While the image
+stays intact it is silent.
+
+## Experiment 1: measuring the server
+
+**Question:** how fast can the canvas change, as seen by a viewer?
+
+**Method:** read the server settings from `/api/config`, then record the
+live event stream at `/api/events` for 60 seconds and measure the time
+between updates (12 December 2026).
+
+**Results:**
+
+| Property | Value |
+|---|---|
+| Rate limit per sending /64 network | 100 pixels/s, burst 500; anything above is dropped silently |
+| Rate limit for the whole canvas | 20,000 pixels/s |
+| Viewer update interval | 100 ms (10 updates/s) |
+
+The server collects all pixel changes for 100 ms and sends them to viewers
+as one batch. In the 60-second recording, 663 batches arrived; the median
+gap between them was 100.0 ms and 80% of gaps fell between 97.8 and
+101.6 ms. At that time about 550 pixels per second were being painted, from
+117 networks.
+
+**Conclusion:** viewers see every change rounded to a multiple of 100 ms.
+For anything that uses timing, such as Morse code, this update interval is
+the real limit, not the rate limit.
+
+## Experiment 2: Morse code over one pixel
+
+**Question:** can a single pixel carry a readable message?
+
+The sender blinks one pixel white (on) and black (off) in Morse code. A
+pixel keeps its colour until changed, so the sender pings only when the
+colour changes. The full signalling, timing and the reasoning behind the
+speed limits are in [pixelMorse.md](pixelMorse.md).
+
+### Speed
+
+The rate limit would allow about 214 words per minute (WPM): the word
+"PARIS ", the standard for measuring Morse speed, needs 28 pings. The
+100 ms update interval is the real limit. A dot must last well over one
+update, or both of its changes can land in the same batch and the dot
+disappears:
+
+| Dot length | WPM | Result |
+|---|---|---|
+| 100 ms | 12 | Unreliable: dots can disappear. |
+| 150 ms | 8 | The specification's maximum. |
+| 200 ms | 6 | The sender's maximum. |
+| 400 ms | 3 | The default. |
+
+### Sending
 
 ```sh
-sudo apt install fping python3-pil
+python3 pixelmorsesender.py "CQ CQ TEST"            # message on the command line
+python3 pixelmorsesender.py --file message.txt      # contents of a file
+python3 pixelmorsesender.py                         # prompt: one message per line
+python3 pixelmorsesender.py --x 500 --y 300 --wpm 6 "SOS"
 ```
 
-From the repository root, send an image:
+The defaults are pixel (1, 1) and 3 WPM; `--wpm` accepts up to 6. Each
+colour change is pinged twice (`--repeat`), 20 ms apart, in case one is
+lost. `--dry-run` prints the timing instead of sending. Ctrl-C during a
+message turns the pixel off before exiting.
+
+### Receiving
 
 ```sh
-python3 pixelpings/send_image.py pixelpings/images/baaa.png --x 100 --y 100
+python3 pixelmorsereceiver.py                         # decoded text on screen
+python3 pixelmorsereceiver.py --output received.txt   # text to a file, status on screen
 ```
 
-From the `pixelpings` directory, use paths relative to that directory:
+The receiver uses the same defaults as the sender. With `--output` the
+screen shows one status line that updates in place:
+
+```
+[█]  .-      4.8 WPM  12 chars  last: 'HELLO W'
+```
+
+The box shows the pixel as the receiver sees it (`█` on, blank off),
+followed by the dots and dashes being received, the estimated speed, the
+number of characters written and the most recent text.
+
+The receiver detects the speed by itself: after every dot or dash it
+re-estimates the dot length from its recent timings. `--wpm` only sets the
+starting estimate; `--fixed-speed` turns detection off. A pause of 10 dot
+lengths or more ends a message and starts a new line.
+
+### Results
+
+- **Timing.** A test message "TEST" at 3 WPM arrived at viewers with every
+  change within 2 ms of its planned time, far inside the 100 ms rounding.
+  The duplicate pings showed up as a single change.
+- **Speed detection.** In a simulation with the sender's real timing,
+  rounded to 100 ms batches, the receiver decoded a 54-character test
+  sentence correctly at 1, 2, 3, 4.5 and 6 WPM, starting from the default
+  3 WPM estimate.
+- **Live test.** "HELLO WORLD" sent at 6 WPM to pixel (1, 1) was decoded
+  exactly, with the speed detected as 6.0 WPM.
+
+### Limitations
+
+- **The first character at high speed.** A single 0.6 s flash could be a
+  6 WPM dash or a 2 WPM dot. Until the receiver has seen both a dot and a
+  dash, a message that starts with a dash can lose its first character
+  ("THE" at 6 WPM came out as "6E"). Pass the sender's speed with `--wpm`
+  to avoid this.
+- **Other users.** Anyone can paint the same pixel. Pixel (1, 1) was painted
+  white by someone else shortly after the first test. Use a quiet pixel;
+  see experiment 3.
+- **Untested assumption.** A pixel that changes twice within one 100 ms
+  batch is assumed to show only its final colour.
+
+## Experiment 3: canvas activity heatmap
+
+**Question:** which parts of the canvas do people paint, and which pixels
+are safe to use for Morse code?
 
 ```sh
-python3 send_image.py images/baaa.png --x 100 --y 100
+python3 pixelheatmap.py                  # 30 minutes, top 10, heatmap-YYYYMMDD-HHMM.png
+python3 pixelheatmap.py --minutes 60 --top 20 --output busy.png
 ```
 
-To resize to 200x200 and send pixels in random order, add `--width 200
---height 200 --fuzz`. To scale the source image to half size, use `--scale 50`.
-If you run the command from the `pixelpings/images` directory instead:
+`pixelheatmap.py` records the live event stream (30 minutes by default) and
+counts how often each pixel is painted. Then it:
 
-```sh
-python3 ../send_image.py baaa.png --x 100 --y 100 --width 200 --height 200 --fuzz
-```
+- **Lists the quietest pixels.** Only pixels never painted during the
+  recording qualify. They are ranked by their distance to the nearest
+  painted pixel, and listed pixels are at least `--separation` (default 50)
+  pixels apart, so they do not all come from one empty area. The quietest
+  pixel is printed as a ready-to-use sender command.
+- **Saves a heatmap PNG.** Pixels never painted are white. Painted pixels
+  run from green (least active) through blue (middle) to red (most active),
+  on a logarithmic scale so that a few busy pixels do not turn everything
+  else green.
 
-For a virtual environment instead, install `python3-full`, create the
-environment from the repository root, then install `pixelpings/requirements.txt`
-inside it:
+Ctrl-C stops the recording early and analyses what was recorded so far.
+The analysis takes about 10 seconds.
 
-```sh
-sudo apt install python3-full fping
-python3 -m venv .venv
-.venv/bin/python -m pip install -r pixelpings/requirements.txt
-```
+### Results
 
-Coordinates are zero-based; `--x` and `--y` select the image's top-left canvas
-pixel. By default pixels are sent row by row; `--fuzz` shuffles their order.
-The script displays a progress bar while submitting one request per
-non-transparent pixel at no more than 100 requests per second. IPv6 connectivity
-is required. `fping` may report targets as unreachable if no echo reply arrives
-within its 100 ms timeout, even though the requests were submitted.
+A one-minute test run (12 December 2026) recorded about 37,000 updates,
+around 616 per second, covering 1.7% of the canvas. The heatmap showed what
+people keep repainting: a large "IPv6", a skyline and some solid blocks, the
+work of repair loops like `keep_image.py`. The busiest pixel was (0, 0),
+painted 49 times in that minute. The quietest pixels lay in the empty area
+at the bottom middle of the canvas, up to 205 pixels from any activity.
+
+One minute is too short to trust the quiet list; use the full 30 minutes, or
+longer, before choosing a pixel for Morse code.
+
+## Contributing
+
+Contributions are welcome; see [contributing.md](contributing.md) and the
+[Code of Conduct](code_of_conduct.md).
+
+## License
+
+This project is licensed under the MIT License; see [LICENSE](LICENSE) and
+the summary in [license.md](license.md).
