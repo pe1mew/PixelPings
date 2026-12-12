@@ -108,6 +108,7 @@ CLOSE_TIMEOUT = 30.0  ##< Seconds the initiator waits for CLOSE to be acknowledg
 CLOSE_LINGER = 5.0  ##< Seconds the responder keeps running after CLOSE.
 MIN_SEED_BYTES = 16  ##< Shortest seed.
 READ_TIMEOUT = 30.0  ##< Seconds without data before the stream is reopened.
+CONFIG_ATTEMPTS = 3  ##< Attempts to read the server settings.
 RECONNECT_DELAY = 2.0  ##< Seconds to wait before reconnecting.
 
 HELLO = 1  ##< Frame type: connection request.
@@ -123,6 +124,13 @@ FILE_DONE = 10  ##< Frame type: file received, with the hash result.
 FILE_CANCEL = 11  ##< Frame type: transfer cancelled.
 CLOSE = 12  ##< Frame type: connection closed.
 RELIABLE_TYPES = {FILE_OFFER, FILE_ANSWER, DATA, FILE_DONE, FILE_CANCEL, CLOSE}
+## Frame type names, for messages.
+TYPE_NAMES = {
+    HELLO: "HELLO", HELLO_REPLY: "HELLO-REPLY", AUTH: "AUTH", READY: "READY",
+    ACK: "ACK", KEEPALIVE_TYPE: "KEEPALIVE", FILE_OFFER: "FILE-OFFER",
+    FILE_ANSWER: "FILE-ANSWER", DATA: "DATA", FILE_DONE: "FILE-DONE",
+    FILE_CANCEL: "FILE-CANCEL", CLOSE: "CLOSE",
+}
 
 ## FILE-ANSWER and FILE-DONE status texts.
 ANSWER_TEXT = {0: "accepted", 1: "refused", 2: "file exists", 3: "too large"}
@@ -541,6 +549,7 @@ class Peer:
         overwrite: bool = False,
         log: Callable[[str], None] = print,
         wall: Callable[[], float] = time.time,
+        verbose: bool = False,
     ) -> None:
         """Create a peer.
 
@@ -556,6 +565,7 @@ class Peer:
         @param overwrite Replace existing files when receiving.
         @param log Function that reports events.
         @param wall Wall clock, for HELLO timestamps.
+        @param verbose Report every lost frame.
         """
         self.initiator = initiator  ##< Role.
         self.seed = seed  ##< Seed bytes.
@@ -569,6 +579,7 @@ class Peer:
         self.overwrite = overwrite  ##< Replace existing files.
         self.log = log  ##< Event reporter.
         self.wall = wall  ##< Wall clock.
+        self.verbose = verbose  ##< Report every lost frame.
 
         out_direction = 0 if initiator else 1
         boot = bootstrap_key(seed)
@@ -610,7 +621,8 @@ class Peer:
         self.finished = False  ##< True when the peer has stopped.
         self.exit_code = 0  ##< 0 if every transfer succeeded.
         self.stats = {"frames": 0, "resent": 0, "repairs": 0, "pixels": 0,
-                      "sent_ok": 0, "received_ok": 0, "failed": 0}  ##< Counters.
+                      "received": 0, "sent_ok": 0, "received_ok": 0,
+                      "failed": 0}  ##< Counters.
 
     # ----- input -----------------------------------------------------------
 
@@ -667,6 +679,7 @@ class Peer:
             decoded = self._read(session_in.positions, index)
             if decoded is not None:
                 kind, floor_delta, body = decoded
+                self.stats["received"] += 1
                 session_in.accept(index, index - floor_delta)
                 self._on_session_frame(kind, body, now)
 
@@ -823,7 +836,7 @@ class Peer:
         stream = self.session_out
         for frame in list(stream.unacked.values()):
             if frame.unsent == 0 and now - frame.last_sent > RETRANSMIT_TIMEOUT:
-                self._lost(frame)
+                self._lost(frame, f"not acknowledged within {RETRANSMIT_TIMEOUT:g} s")
         if now - self.last_valid > PEER_TIMEOUT:
             if self.initiator or (self.rx is not None and self.rx["state"] == "receiving"):
                 self._fail("no frames from the peer; connection lost")
@@ -837,14 +850,21 @@ class Peer:
                     self.log("Peer did not confirm the close.")
                 self._finish()
 
-    def _lost(self, frame: OutFrame) -> None:
-        """Handle a reliable frame that was not acknowledged."""
+    def _lost(self, frame: OutFrame, reason: str) -> None:
+        """Handle a reliable frame that was not acknowledged.
+
+        @param frame The frame.
+        @param reason Why it counts as lost, for the verbose report.
+        """
         stream = self.session_out
         stream.unacked.pop(frame.index, None)
         frame.active = False
         message = frame.message
         message.retries += 1
         self.stats["resent"] += 1
+        if self.verbose:
+            self.log(f"Frame {frame.index} ({TYPE_NAMES[message.kind]}) lost: "
+                     f"{reason}; resending (attempt {message.retries + 1}).")
         if message.retries > MAX_RETRANSMITS:
             if message.kind == CLOSE:
                 self.log("Peer did not confirm the close.")
@@ -1062,7 +1082,7 @@ class Peer:
         for index, frame in list(stream.unacked.items()):
             later = sum(1 for done in acked if done > index)
             if frame.unsent == 0 and later >= FAST_RETRANSMIT:
-                self._lost(frame)
+                self._lost(frame, f"{later} later frames acknowledged")
 
     def _on_close(self, body: bytes, now: float) -> None:
         """The peer closes the connection."""
@@ -1270,6 +1290,13 @@ class Peer:
 
     # ----- status ----------------------------------------------------------
 
+    def summary(self) -> str:
+        """Return the counters for the end of a run."""
+        stats = self.stats
+        return (f"Summary: {stats['frames']} frames sent, {stats['resent']} resent; "
+                f"{stats['pixels']} pixels sent, {stats['repairs']} of them repairs; "
+                f"{stats['received']} frames received.")
+
     def status(self) -> str:
         """Return a one-line progress summary."""
         parts = [self.state]
@@ -1396,12 +1423,19 @@ def fetch_config(server: str) -> dict:
 
     @param server Server base URL.
     @return The settings.
-    @throws OSError If the request fails.
+    @throws OSError If all CONFIG_ATTEMPTS requests fail.
     @throws ValueError If the answer is not JSON.
     """
     url = server.rstrip("/") + "/api/config"
-    with urllib.request.urlopen(url, timeout=READ_TIMEOUT) as response:
-        return json.loads(response.read())
+    for attempt in range(1, CONFIG_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=READ_TIMEOUT) as response:
+                return json.loads(response.read())
+        except OSError:
+            if attempt == CONFIG_ATTEMPTS:
+                raise
+            time.sleep(RECONNECT_DELAY)
+    return {}
 
 
 def prefix_groups(prefix: str) -> str:
@@ -1577,11 +1611,13 @@ def run_peer(peer: Peer, server: str, pinger: Pinger) -> int:
                 show_status(peer.status())
     except KeyboardInterrupt:
         show_status("")
-        print("Interrupted.", file=sys.stderr)
+        peer.log("Interrupted.")
+        peer.log(peer.summary())
         return 130
     finally:
         stop.set()
     show_status("")
+    peer.log(peer.summary())
     return peer.exit_code
 
 
@@ -1667,7 +1703,7 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"not a directory: {download_dir}")
 
     peer = Peer(args.command == "send", seed, key, peer_key, args.region, rate,
-                files, download_dir, args.overwrite, log_line)
+                files, download_dir, args.overwrite, log_line, verbose=args.verbose)
     log_line(f"Own key {fingerprint(key.public_key())}, peer "
              f"{raw_fingerprint(peer_key)}; sending with {pinger.method} at {rate:g} px/s.")
     log_line("Waiting for the peer." if args.command == "send" else "Listening.")
@@ -1718,6 +1754,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--fping", default="fping",
                          help="fping executable, used if no ICMPv6 socket can be opened")
         sub.add_argument("--encrypt", action="store_true", help="use phase 2 (not implemented yet)")
+        sub.add_argument("-v", "--verbose", action="store_true",
+                         help="report every lost frame and why")
         if name == "listen":
             sub.add_argument("--dir", type=Path, default=Path("."),
                              help="directory for received files (default: .)")

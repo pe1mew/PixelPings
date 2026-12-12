@@ -368,7 +368,9 @@ applies per sending /64. The receiver listens, then the sender connects:
     --peer-key keys/peer-b.pub report.pdf photo.jpg
 ```
 
-Both show progress on a status line and log each step. Received files are
+Both show progress on a status line, log each step, and end with a summary
+of frames sent and resent and pixels repaired. `-v` also reports every lost
+frame and why it counted as lost. Received files are
 written as `<name>.part` and renamed only when their SHA-256 hash matches
 the one the sender signed. Existing files are not replaced unless `listen`
 gets `--overwrite`. `--region X,Y,W,H` limits the transfer to part of the
@@ -396,7 +398,13 @@ drop pings and paint over pixels at random. Results of trial runs
 | 8% lost, 5% painted over (about 10% of frames damaged, the specification's target) | 8 of 8 runs correct, with 1 to 8 frames resent per 3 kB. |
 | 15% lost, 10% painted over | 7 of 8 runs correct; in one, a message was lost more than 10 times and the transfer stopped. |
 
-**Live test.** Not done yet.
+**Live test.** Two hosts in different /64 networks (12 December 2026)
+transferred a 1 kB file intact. From the sender's start, the handshake took
+5 s. The file then took 14 s, 70 bytes/s, where about 5 s was expected;
+the CLOSE afterwards took 9 s instead of about 1 s. Both delays match the
+6 s timeout after which a lost frame is resent, which suggests that frames
+were lost; that version of the tool did not report it. For a small file
+such delays dominate. A 100 kB test is next.
 
 ## Contributing
 

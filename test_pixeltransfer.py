@@ -99,7 +99,7 @@ class TransferSetup:
         self.sender = pt.Peer(
             True, SEED, key_a, pt.public_raw(key_b.public_key()),
             files=[self.source / name for name in files],
-            log=lambda text: self.logs.append("A " + text), wall=wall,
+            log=lambda text: self.logs.append("A " + text), wall=wall, verbose=True,
         )
         self.receiver = pt.Peer(
             False, SEED, key_b, pt.public_raw(expected_a.public_key()),
@@ -265,6 +265,9 @@ class SimulatedTransferTests(unittest.TestCase):
         self.assertEqual(setup.sender.exit_code, 0, setup.logs)
         self.assertEqual(setup.receiver.exit_code, 0, setup.logs)
         self.assertGreater(setup.sender.stats["resent"], 0)
+        lost = [text for text in setup.logs if " lost: " in text]
+        self.assertEqual(len(lost), setup.sender.stats["resent"], setup.logs)
+        self.assertIn("frames sent", setup.sender.summary())
         self.assertEqual((setup.target / "heavy.bin").read_bytes(), data)
 
     def test_unknown_key_is_refused(self) -> None:
