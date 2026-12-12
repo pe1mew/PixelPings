@@ -92,7 +92,7 @@ LOOKAHEAD = 128  ##< Frames a receiver expects ahead of its base.
 REUSE_EXCLUSION = 16384  ##< Positions not reused within this many outputs (U).
 MIN_REGION = 131072  ##< Smallest region in pixels.
 ECHO_DELAY = 0.5  ##< Seconds before a sent pixel is checked on the mirror.
-MAX_REPAIRS = 2  ##< Repaints per pixel of a frame that is not held.
+MAX_REPAIRS = 2  ##< Default repaints per pixel of a frame that is not held.
 HELD_CHECK = 2.0  ##< Seconds between checks of a held frame's pixels.
 ACK_INTERVAL = 2.0  ##< Shortest time between ACKs.
 RETRANSMIT_TIMEOUT = 6.0  ##< Seconds without an ACK before a frame is lost.
@@ -105,7 +105,8 @@ BOOTSTRAP_CHECK = 1.0  ##< Seconds between reads of the handshake frames.
 KEEPALIVE = 15.0  ##< Seconds without sending before a KEEPALIVE.
 PEER_TIMEOUT = 60.0  ##< Seconds without a valid frame before giving up.
 CLOSE_TIMEOUT = 30.0  ##< Seconds the initiator waits for CLOSE to be acknowledged.
-CLOSE_LINGER = 5.0  ##< Seconds the responder keeps running after CLOSE.
+CLOSE_LINGER = 15.0  ##< Seconds the responder keeps running after CLOSE; more
+                     ##< than RETRANSMIT_TIMEOUT, so a resent CLOSE is answered.
 MIN_SEED_BYTES = 16  ##< Shortest seed.
 MAX_LATENCY_SAMPLES = 100000  ##< Pixel delays kept for the summary.
 READ_TIMEOUT = 30.0  ##< Seconds without data before the stream is reopened.
@@ -450,6 +451,7 @@ class OutFrame:
         self.active = True  ##< False once acknowledged, released or lost.
         self.first_sent: list[float | None] = [None] * FRAME_PIXELS  ##< First send per slot.
         self.seen = [False] * FRAME_PIXELS  ##< Slot's colour seen in the live feed.
+        self.queued = [False] * FRAME_PIXELS  ##< Slot waiting in the repair queue.
 
 
 class OutStream:
@@ -553,6 +555,7 @@ class Peer:
         log: Callable[[str], None] = print,
         wall: Callable[[], float] = time.time,
         verbose: bool = False,
+        max_repairs: int = MAX_REPAIRS,
     ) -> None:
         """Create a peer.
 
@@ -569,6 +572,8 @@ class Peer:
         @param log Function that reports events.
         @param wall Wall clock, for HELLO timestamps.
         @param verbose Report every lost frame.
+        @param max_repairs Repaints per pixel before a frame is left to the
+               retransmission timers.
         """
         self.initiator = initiator  ##< Role.
         self.seed = seed  ##< Seed bytes.
@@ -583,6 +588,7 @@ class Peer:
         self.log = log  ##< Event reporter.
         self.wall = wall  ##< Wall clock.
         self.verbose = verbose  ##< Report every lost frame.
+        self.max_repairs = max_repairs  ##< Repaints per pixel of a frame not held.
 
         out_direction = 0 if initiator else 1
         boot = bootstrap_key(seed)
@@ -628,7 +634,7 @@ class Peer:
                       "failed": 0, "painted_over": 0, "never_seen": 0}  ##< Counters.
         ## Lost frames by the number of their pixels that were wrong on the canvas.
         self.lost_by_wrong = {"0": 0, "1": 0, "2": 0, "3+": 0}
-        ## Reliable session frames' positions -> (frame, slot), for diagnostics.
+        ## Positions of reliable session frames and held frames -> (frame, slot).
         self.own: dict[int, tuple[OutFrame, int]] = {}
         self.latencies: list[float] = []  ##< Seconds until own pixels appeared.
 
@@ -670,12 +676,28 @@ class Peer:
         self._process(touched, boot_touched, now)
 
     def _seen(self, frame: OutFrame, slot: int, colour: bytes, now: float) -> None:
-        """Note that one of our own pixels appeared in the live feed."""
-        sent = frame.first_sent[slot]
-        if frame.active and not frame.seen[slot] and colour == frame.colours[slot]:
-            frame.seen[slot] = True
-            if sent is not None and len(self.latencies) < MAX_LATENCY_SAMPLES:
-                self.latencies.append(now - sent)
+        """Handle a live-feed change of one of our own pixels.
+
+        The first time our colour appears, its delay is recorded. If the
+        pixel changes to another colour after that, it was painted over, and
+        it is repaired at once instead of at the next echo check (spec 15).
+        """
+        if not frame.active:
+            return
+        if colour == frame.colours[slot]:
+            if not frame.seen[slot]:
+                frame.seen[slot] = True
+                sent = frame.first_sent[slot]
+                if sent is not None and len(self.latencies) < MAX_LATENCY_SAMPLES:
+                    self.latencies.append(now - sent)
+        elif frame.seen[slot]:
+            self._queue_repair(frame, slot)
+
+    def _queue_repair(self, frame: OutFrame, slot: int) -> None:
+        """Queue a slot for repainting, if it may still be repaired."""
+        if not frame.queued[slot] and (frame.held or frame.repairs[slot] < self.max_repairs):
+            frame.queued[slot] = True
+            self.repairs.append((frame, slot))
 
     def _retire(self, frame: OutFrame) -> None:
         """Mark a frame inactive and stop watching its pixels."""
@@ -745,6 +767,7 @@ class Peer:
         """Return the next pixel to send: a repair first, then frame slots."""
         while self.repairs:
             frame, slot = self.repairs.popleft()
+            frame.queued[slot] = False
             if frame.active:
                 frame.repairs[slot] += 1
                 self.stats["repairs"] += 1
@@ -778,8 +801,8 @@ class Peer:
                         self.checks,
                         (now + HELD_CHECK, next(self.check_order), frame, slot),
                     )
-            elif frame.held or frame.repairs[slot] < MAX_REPAIRS:
-                self.repairs.append((frame, slot))
+            else:
+                self._queue_repair(frame, slot)
 
     def _send_frame(
         self, stream: OutStream, message: Message, now: float, index: int | None = None
@@ -804,9 +827,9 @@ class Peer:
         frame = OutFrame(index, message, data, stream.positions.frame(index))
         if message.reliable:
             stream.unacked[index] = frame
-            if stream is self.session_out:
-                for slot, position in enumerate(frame.pixels):
-                    self.own[position] = (frame, slot)
+        if message.held or (message.reliable and stream is self.session_out):
+            for slot, position in enumerate(frame.pixels):
+                self.own[position] = (frame, slot)
         self.pending.extend((frame, slot) for slot in range(FRAME_PIXELS))
         self.stats["frames"] += 1
         if stream is self.session_out:
@@ -946,7 +969,7 @@ class Peer:
     def _release_held(self) -> None:
         """Stop repairing the held handshake frames."""
         for frame in self.held:
-            frame.active = False
+            self._retire(frame)
         self.held.clear()
 
     # ----- handshake -------------------------------------------------------
@@ -1712,6 +1735,8 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     problem = check_region(args.region)
     if problem:
         parser.error(problem)
+    if not 0 <= args.repairs <= 20:
+        parser.error("repairs must be between 0 and 20")
     if not 0 < args.rate <= MAX_RATE:
         parser.error(f"rate must be greater than 0 and at most {MAX_RATE:g}")
     try:
@@ -1760,9 +1785,11 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"not a directory: {download_dir}")
 
     peer = Peer(args.command == "send", seed, key, peer_key, args.region, rate,
-                files, download_dir, args.overwrite, log_line, verbose=args.verbose)
+                files, download_dir, args.overwrite, log_line, verbose=args.verbose,
+                max_repairs=args.repairs)
     log_line(f"Own key {fingerprint(key.public_key())}, peer "
-             f"{raw_fingerprint(peer_key)}; sending with {pinger.method} at {rate:g} px/s.")
+             f"{raw_fingerprint(peer_key)}; sending with {pinger.method} at {rate:g} px/s, "
+             f"{args.repairs} repairs per pixel.")
     log_line("Waiting for the peer." if args.command == "send" else "Listening.")
     return run_peer(peer, args.server, pinger)
 
@@ -1813,6 +1840,9 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--encrypt", action="store_true", help="use phase 2 (not implemented yet)")
         sub.add_argument("-v", "--verbose", action="store_true",
                          help="report every lost frame and why")
+        sub.add_argument("--repairs", type=int, default=MAX_REPAIRS,
+                         help="repaints per wrong pixel before a frame is resent "
+                         f"(default: {MAX_REPAIRS})")
         if name == "listen":
             sub.add_argument("--dir", type=Path, default=Path("."),
                              help="directory for received files (default: .)")

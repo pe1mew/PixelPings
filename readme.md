@@ -373,7 +373,12 @@ of frames sent and resent and pixels repaired. `-v` also reports every lost
 frame: why it counted as lost, and how many of its pixels were wrong on the
 canvas, split into pixels that appeared and were then painted over and
 pixels that never appeared. The summary then adds these totals and how long
-the sender's own pixels took to appear in the live feed. Received files are
+the sender's own pixels took to appear in the live feed. `--repairs N`
+sets how often the sender repaints a wrong pixel before it resends the whole
+frame (default 2). A pixel that someone paints over after it appeared is
+repainted at the next tick, as soon as the live feed shows the change; in
+simulation this lets transfers win against repair loops that check every few
+seconds. Received files are
 written as `<name>.part` and renamed only when their SHA-256 hash matches
 the one the sender signed. Existing files are not replaced unless `listen`
 gets `--overwrite`. `--region X,Y,W,H` limits the transfer to part of the

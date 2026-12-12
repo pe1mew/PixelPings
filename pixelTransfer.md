@@ -403,8 +403,15 @@ a pixel, it compares the mirror with the intended colour:
 
 - **Different** (ping lost, rate limit hit, or painted over): repaint the
   pixel at the next tick, as a repair.
-- **At most 2 repairs** per pixel. After that, the reliability layer takes
-  over (section 14).
+- **Painted over later**: the sender also watches its own pixels in the live
+  feed. When a pixel that already showed its colour changes to another
+  colour, it is repaired at the next tick, without waiting for a check. The
+  receiver decodes a frame as soon as all its pixels are right at once, so a
+  quick repair usually wins against a repair loop that checks every few
+  seconds.
+- **At most 2 repairs** per pixel by default; the sender may choose
+  another limit (`--repairs`), which the peer need not know. After that,
+  the reliability layer takes over (section 14).
 - **Held frames** (section 12.3) are checked every 2 s for as long as they
   are held, with no limit on repairs.
 
@@ -601,8 +608,9 @@ already has the whole file.
 
 **Closing.** After the last file, the initiator sends CLOSE and stops when
 it is acknowledged. If that takes more than 30 s, or CLOSE is lost more
-than 10 times, it stops anyway, without an error. The responder stops 5 s
-after receiving CLOSE. If CLOSE never arrives, it stops 60 s after the last
+than 10 times, it stops anyway, without an error. The responder stops 15 s
+after receiving CLOSE, longer than the 6 s retransmission timeout, so that
+it can still acknowledge a CLOSE that is sent again. If CLOSE never arrives, it stops 60 s after the last
 valid frame: without an error if no file is being received, with an error
 otherwise.
 

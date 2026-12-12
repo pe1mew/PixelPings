@@ -20,19 +20,25 @@ class FakeCanvas:
     It applies a token bucket per sender (100 px/s, burst 500), drops pings
     at random, paints over pixels at random, and publishes the changes as
     one batch per tick. A share of the canvas can be guarded, like artwork
-    kept by a repair loop: a pixel painted there is painted back one batch
-    later.
+    kept by a repair loop such as keep_image.py: the loop checks each guarded
+    pixel every `interval` seconds, at its own phase, and paints back any
+    change. The default interval is one batch.
     """
 
+    BACKGROUND = bytes((0x0B, 0x10, 0x26))
+
     def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0,
-                 guarded: float = 0.0) -> None:
+                 guarded: float = 0.0, interval: float = pt.TICK) -> None:
         self.rng = random.Random(seed)
         self.loss = loss
         self.overwrite = overwrite
-        self.guarded = set(self.rng.sample(range(pt.PIXELS), int(guarded * pt.PIXELS)))
-        self.restore: list[tuple[int, bytes]] = []
-        self.restore_next: list[tuple[int, bytes]] = []
-        self.rgb = bytearray(bytes((0x0B, 0x10, 0x26)) * pt.PIXELS)
+        self.interval = interval
+        self.phase = {
+            position: self.rng.random() * interval
+            for position in self.rng.sample(range(pt.PIXELS), int(guarded * pt.PIXELS))
+        }
+        self.dirty: dict[int, float] = {}
+        self.rgb = bytearray(self.BACKGROUND * pt.PIXELS)
         self.batch = bytearray()
         self.noise: list[int] = []
         self.buckets: dict[int, tuple[float, float]] = {}
@@ -52,19 +58,20 @@ class FakeCanvas:
             tokens -= 1
             if self.rng.random() < self.loss:
                 continue
-            if position in self.guarded:
-                self.restore_next.append(
-                    (position, bytes(self.rgb[3 * position:3 * position + 3]))
-                )
+            phase = self.phase.get(position)
+            if phase is not None and position not in self.dirty:
+                scans = int((now - phase) // self.interval) + 1
+                self.dirty[position] = max(phase + scans * self.interval, now + pt.TICK / 2)
             self.set(position, colour)
             if self.rng.random() < self.overwrite:
                 self.noise.append(position)
         self.buckets[sender] = (tokens, now)
 
-    def flush(self) -> bytes:
-        for position, colour in self.restore:
-            self.set(position, colour)
-        self.restore, self.restore_next = self.restore_next, []
+    def flush(self, now: float) -> bytes:
+        for position, due in list(self.dirty.items()):
+            if due <= now + pt.TICK / 2:
+                del self.dirty[position]
+                self.set(position, self.BACKGROUND)
         for position in self.noise:
             self.set(position, bytes(self.rng.randrange(256) for _ in range(3)))
         self.noise.clear()
@@ -82,7 +89,7 @@ def simulate(peers: list, canvas: FakeCanvas, clock: list, limit: float) -> floa
         clock[0] = now
         for number, peer in enumerate(peers):
             canvas.paint(number, peer.tick(now), now)
-        data = canvas.flush()
+        data = canvas.flush(now)
         for peer in peers:
             peer.on_px(data, now)
         now = round(now + pt.TICK, 6)
@@ -297,6 +304,20 @@ class SimulatedTransferTests(unittest.TestCase):
         self.assertEqual(sum(sender.lost_by_wrong.values()), sender.stats["resent"])
         self.assertGreater(sender.stats["painted_over"], 0)
         self.assertIn("painted over", sender.summary())
+
+    def test_slow_repair_loops_are_beaten(self) -> None:
+        # A repair loop that checks every 5 s paints our pixels back long
+        # after they appeared. The sender repaints them as soon as the live
+        # feed shows it, so frames are decoded instead of resent.
+        data = os.urandom(10000)
+        setup = TransferSetup({"slow.bin": data})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(3, guarded=0.2, interval=5.0), 600)
+        sender = setup.sender
+        self.assertEqual(sender.exit_code, 0, setup.logs)
+        self.assertEqual((setup.target / "slow.bin").read_bytes(), data)
+        self.assertGreater(sender.stats["repairs"], 0)
+        self.assertLessEqual(sender.stats["resent"], 3, setup.logs)
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)
