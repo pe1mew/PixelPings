@@ -25,6 +25,7 @@ that use it in other ways:
 | `pixelmorsereceiver.py` | Watch one pixel and decode its Morse code. |
 | `pixelheatmap.py` | Record canvas activity, list quiet pixels, save a heatmap. |
 | `pixelMorse.md` | Specification of the Morse code signalling. |
+| `pixelTransfer.md` | Specification of file transfer over the canvas (draft, not implemented). |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
