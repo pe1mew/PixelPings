@@ -425,6 +425,17 @@ report of `-v` is meant to find out. About 13% of the receiver's ACK frames
 were lost as well, which costs little, because each ACK repeats the
 previous ones.
 
+Later runs showed what `-v` was meant to find. While the sender's pixels got
+through, every wrong pixel had appeared and was then painted over by someone
+else; none were lost on the way. That led to the immediate repair described
+above. Those runs also showed a server limit the site does not document:
+after about 4 minutes of sending at 95 px/s, in one or two transfers, the
+server ignored every ping from the sender's /64. It still answered the
+pings, but painted nothing, even at 5 px/s, and the block covered every
+host in that /64. It ended within an hour. The other /64, which had sent
+much less, was not affected. Until the trigger is known, keep transfers
+from one /64 to a few minutes.
+
 ## Contributing
 
 Contributions are welcome; see [contributing.md](contributing.md) and the

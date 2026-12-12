@@ -43,6 +43,7 @@ import getpass
 import hashlib
 import heapq
 import hmac
+import http.client
 import ipaddress
 import itertools
 import json
@@ -1578,8 +1579,13 @@ def read_events(server: str, events: queue.Queue, stop: threading.Event) -> None
                                 else:
                                     events.put(("snapshot", rgb))
                         event, data = "", []
-        except (OSError, ValueError) as exc:
-            events.put(("error", f"connection lost: {exc}"))
+            if not stop.is_set():
+                events.put(("error", "stream ended; reconnecting"))
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            events.put(("error", f"connection lost: {exc!r}; reconnecting"))
+        except Exception as exc:  # pylint: disable=broad-except
+            # The reader must never die: without it the peer is blind.
+            events.put(("error", f"unexpected error: {exc!r}; reconnecting"))
         stop.wait(RECONNECT_DELAY)
 
 

@@ -1,8 +1,10 @@
 """Tests for pixeltransfer.py, including transfers over a simulated canvas."""
 
 import os
+import queue
 import random
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -318,6 +320,38 @@ class SimulatedTransferTests(unittest.TestCase):
         self.assertEqual((setup.target / "slow.bin").read_bytes(), data)
         self.assertGreater(sender.stats["repairs"], 0)
         self.assertLessEqual(sender.stats["resent"], 3, setup.logs)
+
+    def test_live_feed_reader_survives_a_broken_stream(self) -> None:
+        # The server may end the chunked stream mid-chunk; the reader must
+        # report it and reconnect instead of dying.
+        import http.client
+        from unittest import mock
+
+        stop = threading.Event()
+        calls = []
+
+        class Broken:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                calls.append(1)
+                if len(calls) >= 2:
+                    stop.set()
+                yield b"event: px\n"
+                raise http.client.IncompleteRead(b"")
+
+        events: queue.Queue = queue.Queue()
+        with mock.patch.object(pt.urllib.request, "urlopen", return_value=Broken()), \
+                mock.patch.object(pt, "RECONNECT_DELAY", 0.0):
+            pt.read_events("http://example.invalid", events, stop)
+        self.assertEqual(len(calls), 2)
+        kind, value = events.get_nowait()
+        self.assertEqual(kind, "error")
+        self.assertIn("IncompleteRead", value)
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)
