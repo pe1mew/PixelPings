@@ -107,6 +107,7 @@ PEER_TIMEOUT = 60.0  ##< Seconds without a valid frame before giving up.
 CLOSE_TIMEOUT = 30.0  ##< Seconds the initiator waits for CLOSE to be acknowledged.
 CLOSE_LINGER = 5.0  ##< Seconds the responder keeps running after CLOSE.
 MIN_SEED_BYTES = 16  ##< Shortest seed.
+MAX_LATENCY_SAMPLES = 100000  ##< Pixel delays kept for the summary.
 READ_TIMEOUT = 30.0  ##< Seconds without data before the stream is reopened.
 CONFIG_ATTEMPTS = 3  ##< Attempts to read the server settings.
 RECONNECT_DELAY = 2.0  ##< Seconds to wait before reconnecting.
@@ -447,6 +448,8 @@ class OutFrame:
         self.unsent = FRAME_PIXELS  ##< Slots not yet sent once.
         self.last_sent = 0.0  ##< Time the last pixel was sent.
         self.active = True  ##< False once acknowledged, released or lost.
+        self.first_sent: list[float | None] = [None] * FRAME_PIXELS  ##< First send per slot.
+        self.seen = [False] * FRAME_PIXELS  ##< Slot's colour seen in the live feed.
 
 
 class OutStream:
@@ -622,7 +625,12 @@ class Peer:
         self.exit_code = 0  ##< 0 if every transfer succeeded.
         self.stats = {"frames": 0, "resent": 0, "repairs": 0, "pixels": 0,
                       "received": 0, "sent_ok": 0, "received_ok": 0,
-                      "failed": 0}  ##< Counters.
+                      "failed": 0, "painted_over": 0, "never_seen": 0}  ##< Counters.
+        ## Lost frames by the number of their pixels that were wrong on the canvas.
+        self.lost_by_wrong = {"0": 0, "1": 0, "2": 0, "3+": 0}
+        ## Reliable session frames' positions -> (frame, slot), for diagnostics.
+        self.own: dict[int, tuple[OutFrame, int]] = {}
+        self.latencies: list[float] = []  ##< Seconds until own pixels appeared.
 
     # ----- input -----------------------------------------------------------
 
@@ -651,12 +659,30 @@ class Peer:
             if position >= PIXELS:
                 continue
             mirror[3 * position:3 * position + 3] = data[i + 3:i + 6]
+            own = self.own.get(position)
+            if own is not None:
+                self._seen(own[0], own[1], data[i + 3:i + 6], now)
             frame = table.get(position)
             if frame is not None:
                 touched.add(frame)
             if position in self.boot_watch:
                 boot_touched = True
         self._process(touched, boot_touched, now)
+
+    def _seen(self, frame: OutFrame, slot: int, colour: bytes, now: float) -> None:
+        """Note that one of our own pixels appeared in the live feed."""
+        sent = frame.first_sent[slot]
+        if frame.active and not frame.seen[slot] and colour == frame.colours[slot]:
+            frame.seen[slot] = True
+            if sent is not None and len(self.latencies) < MAX_LATENCY_SAMPLES:
+                self.latencies.append(now - sent)
+
+    def _retire(self, frame: OutFrame) -> None:
+        """Mark a frame inactive and stop watching its pixels."""
+        frame.active = False
+        for position in frame.pixels:
+            if self.own.get(position, (None,))[0] is frame:
+                del self.own[position]
 
     def _read(self, positions: PositionStream, index: int) -> tuple[int, int, bytes] | None:
         """Read and decode a frame from the mirror."""
@@ -734,6 +760,8 @@ class Peer:
     def _sent(self, frame: OutFrame, slot: int, now: float) -> Pixel:
         """Record that a slot is sent and schedule its echo check."""
         frame.last_sent = now
+        if frame.first_sent[slot] is None:
+            frame.first_sent[slot] = now
         heapq.heappush(self.checks, (now + ECHO_DELAY, next(self.check_order), frame, slot))
         return frame.pixels[slot], frame.colours[slot]
 
@@ -776,6 +804,9 @@ class Peer:
         frame = OutFrame(index, message, data, stream.positions.frame(index))
         if message.reliable:
             stream.unacked[index] = frame
+            if stream is self.session_out:
+                for slot, position in enumerate(frame.pixels):
+                    self.own[position] = (frame, slot)
         self.pending.extend((frame, slot) for slot in range(FRAME_PIXELS))
         self.stats["frames"] += 1
         if stream is self.session_out:
@@ -858,13 +889,23 @@ class Peer:
         """
         stream = self.session_out
         stream.unacked.pop(frame.index, None)
-        frame.active = False
+        wrong = [
+            slot for slot, position in enumerate(frame.pixels)
+            if self.mirror[3 * position:3 * position + 3] != frame.colours[slot]
+        ]
+        painted_over = sum(1 for slot in wrong if frame.seen[slot])
+        self.stats["painted_over"] += painted_over
+        self.stats["never_seen"] += len(wrong) - painted_over
+        self.lost_by_wrong[str(len(wrong)) if len(wrong) < 3 else "3+"] += 1
+        self._retire(frame)
         message = frame.message
         message.retries += 1
         self.stats["resent"] += 1
         if self.verbose:
             self.log(f"Frame {frame.index} ({TYPE_NAMES[message.kind]}) lost: "
-                     f"{reason}; resending (attempt {message.retries + 1}).")
+                     f"{reason}; {len(wrong)} of {FRAME_PIXELS} pixels wrong "
+                     f"({painted_over} painted over, {len(wrong) - painted_over} "
+                     f"never appeared); resending (attempt {message.retries + 1}).")
         if message.retries > MAX_RETRANSMITS:
             if message.kind == CLOSE:
                 self.log("Peer did not confirm the close.")
@@ -1076,7 +1117,7 @@ class Peer:
         for index, frame in list(stream.unacked.items()):
             if index < base or index in acked:
                 del stream.unacked[index]
-                frame.active = False
+                self._retire(frame)
                 if frame.message.on_ack is not None:
                     frame.message.on_ack(now)
         for index, frame in list(stream.unacked.items()):
@@ -1189,7 +1230,7 @@ class Peer:
         for index, frame in list(stream.unacked.items()):
             if is_data(frame.message):
                 del stream.unacked[index]
-                frame.active = False
+                self._retire(frame)
         self.retransmit = deque(m for m in self.retransmit if not is_data(m))
 
     def _on_cancel(self, body: bytes, now: float) -> None:
@@ -1291,11 +1332,25 @@ class Peer:
     # ----- status ----------------------------------------------------------
 
     def summary(self) -> str:
-        """Return the counters for the end of a run."""
+        """Return the counters for the end of a run, one or more lines."""
         stats = self.stats
-        return (f"Summary: {stats['frames']} frames sent, {stats['resent']} resent; "
-                f"{stats['pixels']} pixels sent, {stats['repairs']} of them repairs; "
-                f"{stats['received']} frames received.")
+        lines = [f"Summary: {stats['frames']} frames sent, {stats['resent']} resent; "
+                 f"{stats['pixels']} pixels sent, {stats['repairs']} of them repairs; "
+                 f"{stats['received']} frames received."]
+        if stats["resent"]:
+            by_wrong = ", ".join(f"{key}: {value}" for key, value in self.lost_by_wrong.items())
+            lines.append(f"Lost frames by pixels wrong on the canvas: {by_wrong}. "
+                         f"Wrong pixels: {stats['painted_over']} painted over, "
+                         f"{stats['never_seen']} never appeared.")
+        if self.latencies:
+            ordered = sorted(self.latencies)
+            median = ordered[len(ordered) // 2] * 1000
+            slow = ordered[int(len(ordered) * 0.9)] * 1000
+            worst = ordered[-1] * 1000
+            lines.append(f"Own pixels appeared after {median:.0f} ms (median), "
+                         f"{slow:.0f} ms (90%), {worst:.0f} ms (slowest); "
+                         f"{len(ordered)} measured.")
+        return "\n".join(lines)
 
     def status(self) -> str:
         """Return a one-line progress summary."""
@@ -1612,12 +1667,14 @@ def run_peer(peer: Peer, server: str, pinger: Pinger) -> int:
     except KeyboardInterrupt:
         show_status("")
         peer.log("Interrupted.")
-        peer.log(peer.summary())
+        for line in peer.summary().splitlines():
+            peer.log(line)
         return 130
     finally:
         stop.set()
     show_status("")
-    peer.log(peer.summary())
+    for line in peer.summary().splitlines():
+        peer.log(line)
     return peer.exit_code
 
 

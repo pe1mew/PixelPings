@@ -19,13 +19,19 @@ class FakeCanvas:
 
     It applies a token bucket per sender (100 px/s, burst 500), drops pings
     at random, paints over pixels at random, and publishes the changes as
-    one batch per tick.
+    one batch per tick. A share of the canvas can be guarded, like artwork
+    kept by a repair loop: a pixel painted there is painted back one batch
+    later.
     """
 
-    def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0) -> None:
+    def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0,
+                 guarded: float = 0.0) -> None:
         self.rng = random.Random(seed)
         self.loss = loss
         self.overwrite = overwrite
+        self.guarded = set(self.rng.sample(range(pt.PIXELS), int(guarded * pt.PIXELS)))
+        self.restore: list[tuple[int, bytes]] = []
+        self.restore_next: list[tuple[int, bytes]] = []
         self.rgb = bytearray(bytes((0x0B, 0x10, 0x26)) * pt.PIXELS)
         self.batch = bytearray()
         self.noise: list[int] = []
@@ -46,12 +52,19 @@ class FakeCanvas:
             tokens -= 1
             if self.rng.random() < self.loss:
                 continue
+            if position in self.guarded:
+                self.restore_next.append(
+                    (position, bytes(self.rgb[3 * position:3 * position + 3]))
+                )
             self.set(position, colour)
             if self.rng.random() < self.overwrite:
                 self.noise.append(position)
         self.buckets[sender] = (tokens, now)
 
     def flush(self) -> bytes:
+        for position, colour in self.restore:
+            self.set(position, colour)
+        self.restore, self.restore_next = self.restore_next, []
         for position in self.noise:
             self.set(position, bytes(self.rng.randrange(256) for _ in range(3)))
         self.noise.clear()
@@ -269,6 +282,21 @@ class SimulatedTransferTests(unittest.TestCase):
         self.assertEqual(len(lost), setup.sender.stats["resent"], setup.logs)
         self.assertIn("frames sent", setup.sender.summary())
         self.assertEqual((setup.target / "heavy.bin").read_bytes(), data)
+
+    def test_guarded_pixels_are_reported_as_painted_over(self) -> None:
+        # Repairs cannot beat a repair loop, so frames that hit guarded
+        # pixels are lost and sent again at new positions.
+        data = os.urandom(6000)
+        setup = TransferSetup({"guarded.bin": data})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(7, guarded=0.005), 600)
+        sender = setup.sender
+        self.assertEqual(sender.exit_code, 0, setup.logs)
+        self.assertEqual((setup.target / "guarded.bin").read_bytes(), data)
+        self.assertGreater(sender.stats["resent"], 0)
+        self.assertEqual(sum(sender.lost_by_wrong.values()), sender.stats["resent"])
+        self.assertGreater(sender.stats["painted_over"], 0)
+        self.assertIn("painted over", sender.summary())
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)

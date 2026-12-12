@@ -370,7 +370,10 @@ applies per sending /64. The receiver listens, then the sender connects:
 
 Both show progress on a status line, log each step, and end with a summary
 of frames sent and resent and pixels repaired. `-v` also reports every lost
-frame and why it counted as lost. Received files are
+frame: why it counted as lost, and how many of its pixels were wrong on the
+canvas, split into pixels that appeared and were then painted over and
+pixels that never appeared. The summary then adds these totals and how long
+the sender's own pixels took to appear in the live feed. Received files are
 written as `<name>.part` and renamed only when their SHA-256 hash matches
 the one the sender signed. Existing files are not replaced unless `listen`
 gets `--overwrite`. `--region X,Y,W,H` limits the transfer to part of the
@@ -404,7 +407,18 @@ transferred a 1 kB file intact. From the sender's start, the handshake took
 the CLOSE afterwards took 9 s instead of about 1 s. Both delays match the
 6 s timeout after which a lost frame is resent, which suggests that frames
 were lost; that version of the tool did not report it. For a small file
-such delays dominate. A 100 kB test is next.
+such delays dominate.
+
+A second run sent a 100 kB file, also intact, in 535 s: 187 bytes/s, 72% of
+the maximum. The sender resent 193 of its 771 frames (25%); the receiver
+decoded 581 of them, so the resent frames had really not arrived, rather
+than being resent too early. Only 3.3% of the sender's pixels needed a
+repaint. Random, independent damage at that level would be repaired almost
+completely (the simulation shows no resent frames at 8% ping loss), so
+some pixels must fail persistently. Why is not yet known; the per-pixel
+report of `-v` is meant to find out. About 13% of the receiver's ACK frames
+were lost as well, which costs little, because each ACK repeats the
+previous ones.
 
 ## Contributing
 
