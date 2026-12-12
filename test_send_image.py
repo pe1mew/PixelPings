@@ -1,0 +1,102 @@
+import io
+import subprocess
+import unittest
+from contextlib import redirect_stderr
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+import send_image
+
+
+class SendImageTests(unittest.TestCase):
+    def test_pixel_address_uses_pixelpings_encoding(self) -> None:
+        self.assertEqual(
+            send_image.pixel_address(640, 360, (220, 0, 103)),
+            "2001:678:ed0:1225:640:360:dc00:6700",
+        )
+
+    def test_resize_and_skip_transparent_pixels_at_offset(self) -> None:
+        source = Image.new("RGBA", (2, 1))
+        source.putpixel((0, 0), (255, 0, 0, 255))
+        source.putpixel((1, 0), (0, 255, 0, 0))
+
+        resized = send_image.resize_image(source, 2, 1)
+        addresses = list(send_image.pixel_addresses(resized, 10, 20))
+
+        self.assertEqual(resized.size, (2, 1))
+        self.assertEqual(
+            addresses,
+            ["2001:678:ed0:1225:10:20:ff00:0000"],
+        )
+
+    def test_validate_placement_rejects_images_outside_canvas(self) -> None:
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            send_image.validate_placement(send_image.WIDTH - 1, 0, 2, 1)
+
+    def test_output_size_defaults_and_scales_to_available_canvas(self) -> None:
+        size, auto_scaled = send_image.output_size(
+            2000, 1000, None, None, 100, 100, 50
+        )
+
+        self.assertEqual(size, (1820, 910))
+        self.assertTrue(auto_scaled)
+
+    def test_output_size_applies_scale_percentage(self) -> None:
+        size, auto_scaled = send_image.output_size(
+            200, 100, None, None, 50, 0, 0
+        )
+
+        self.assertEqual(size, (100, 50))
+        self.assertFalse(auto_scaled)
+
+    def test_fuzz_shuffles_pixel_addresses(self) -> None:
+        image = Image.new("RGB", (2, 1))
+        image.putpixel((0, 0), (255, 0, 0))
+        image.putpixel((1, 0), (0, 255, 0))
+        expected = list(send_image.pixel_addresses(image))
+
+        with patch(
+            "send_image.random.shuffle",
+            side_effect=lambda values: values.reverse(),
+        ):
+            addresses = list(send_image.pixel_addresses(image, fuzz=True))
+
+        self.assertEqual(addresses, list(reversed(expected)))
+
+    @patch("send_image.subprocess.run")
+    def test_send_addresses_batches_and_applies_rate_limit(
+        self, run: Mock
+    ) -> None:
+        run.side_effect = [
+            subprocess.CompletedProcess(args=[], returncode=0),
+            subprocess.CompletedProcess(args=[], returncode=1),
+        ]
+        addresses = (f"address-{index}" for index in range(501))
+        progress = io.StringIO()
+
+        with redirect_stderr(progress):
+            sent, unreachable_batches = send_image.send_addresses(
+                addresses,
+                "fping",
+                total_pixels=501,
+            )
+
+        self.assertEqual((sent, unreachable_batches), (501, 1))
+        self.assertIn("500/501", progress.getvalue())
+        self.assertIn("501/501", progress.getvalue())
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("--interval=10", run.call_args_list[0].args[0])
+        self.assertIn("--timeout=100", run.call_args_list[0].args[0])
+        self.assertEqual(
+            len(run.call_args_list[0].kwargs["input"].splitlines()),
+            send_image.BATCH_SIZE,
+        )
+        self.assertEqual(
+            len(run.call_args_list[1].kwargs["input"].splitlines()),
+            1,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
