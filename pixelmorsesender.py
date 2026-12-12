@@ -63,8 +63,8 @@ from pathlib import Path
 PIXELPINGS_PREFIX = "2001:678:ed0:1225"  ##< Address prefix of the Pixelpings server.
 WIDTH = 1920  ##< Canvas width in pixels.
 HEIGHT = 1080  ##< Canvas height in pixels.
-DEFAULT_X = 1  ##< Default pixel column.
-DEFAULT_Y = 1  ##< Default pixel row.
+DEFAULT_X = 1489  ##< Default pixel column, a quiet one (see readme).
+DEFAULT_Y = 383  ##< Default pixel row, a quiet one (see readme).
 DEFAULT_WPM = 3.0  ##< Default speed in words per minute.
 MAX_WPM = 6.0  ##< Highest speed allowed; a 200 ms dot at the 100 ms canvas update.
 DEFAULT_PINGS = 2  ##< Pings sent per transition, as protection against loss.

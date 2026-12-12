@@ -5,7 +5,7 @@
 ## @details The script watches one canvas pixel on the Pixelpings live feed
 ## and decodes the Morse code that `pixelmorsesender.py` sends with it, as
 ## specified in `pixelMorse.md`. White means on; any other colour means off.
-## It uses the same defaults as the sender: pixel (1, 1) and 3 WPM.
+## It uses the same defaults as the sender: pixel (1489, 383) and 3 WPM.
 ##
 ## @par Output
 ## Without `--output`, the decoded text is printed to the screen as it
@@ -72,8 +72,8 @@ from pathlib import Path
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Pixelpings server URL.
 WIDTH = 1920  ##< Canvas width in pixels.
 HEIGHT = 1080  ##< Canvas height in pixels.
-DEFAULT_X = 1  ##< Default pixel column, as in pixelmorsesender.py.
-DEFAULT_Y = 1  ##< Default pixel row, as in pixelmorsesender.py.
+DEFAULT_X = 1489  ##< Default pixel column, as in pixelmorsesender.py.
+DEFAULT_Y = 383  ##< Default pixel row, as in pixelmorsesender.py.
 DEFAULT_WPM = 3.0  ##< Default starting speed, as in pixelmorsesender.py.
 MIN_DOT = 0.15  ##< Shortest dot length accepted by speed detection (8 WPM).
 MAX_DOT = 2.4  ##< Longest dot length accepted by speed detection (0.5 WPM).

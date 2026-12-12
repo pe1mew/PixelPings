@@ -26,7 +26,6 @@ that use it in other ways:
 | `pixelheatmap.py` | Record canvas activity, list quiet pixels, save a heatmap. |
 | `pixelMorse.md` | Specification of the Morse code signalling. |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
-| `images/` | Example images. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
 
@@ -81,7 +80,7 @@ to viewers at `/api/events`.
 `send_image.py` paints an image onto the canvas once:
 
 ```sh
-./send_image.py images/baaa.png --x 100 --y 100
+./send_image.py picture.png --x 100 --y 100
 ```
 
 Set the image's top-left position with `--x` and `--y`. `--width` and
@@ -194,7 +193,8 @@ disappears:
 ./pixelmorsesender.py -r -m "CQ CQ TEST"            # keep sending until Ctrl-C
 ```
 
-The defaults are pixel (1, 1) and 3 WPM; `--wpm` accepts up to 6. With
+The defaults are pixel (1489, 383), the quietest pixel found in
+experiment 3, and 3 WPM; `--wpm` accepts up to 6. With
 `-r`/`--repeat` the message (from the command line or a file) is sent again
 and again until Ctrl-C. Between repetitions the pixel stays off for 14 dot
 lengths, so the receiver puts each repetition on its own line; `--pause
@@ -245,9 +245,10 @@ lengths or more ends a message and starts a new line.
   dash, a message that starts with a dash can lose its first character
   ("THE" at 6 WPM came out as "6E"). Pass the sender's speed with `--wpm`
   to avoid this.
-- **Other users.** Anyone can paint the same pixel. Pixel (1, 1) was painted
-  white by someone else shortly after the first test. Use a quiet pixel;
-  see experiment 3.
+- **Other users.** Anyone can paint the same pixel. Pixel (1, 1), the
+  first default, was painted white by someone else shortly after the first
+  test. The default is now a quiet pixel from experiment 3, but quiet
+  areas can fill up; rerun the heatmap before relying on one.
 - **Untested assumption.** A pixel that changes twice within one 100 ms
   batch is assumed to show only its final colour.
 
@@ -286,8 +287,38 @@ work of repair loops like `keep_image.py`. The busiest pixel was (0, 0),
 painted 49 times in that minute. The quietest pixels lay in the empty area
 at the bottom middle of the canvas, up to 205 pixels from any activity.
 
-One minute is too short to trust the quiet list; use the full 30 minutes, or
-longer, before choosing a pixel for Morse code.
+A 30-minute run (12 December 2026) recorded 1,569,464 updates, 872 per
+second. 737,612 of the 2,073,600 pixels were painted at least once (35.6%).
+The busiest pixel was again (0, 0), painted 1,376 times.
+
+- **Repaired artwork.** The same pieces stand out: the large "IPv6", a
+  skyline labelled "FELDKIRCHEN", "FFMUC" in block letters, an Arch Linux
+  logo, a web address at the top right, small icons and solid blocks. They
+  show mostly as green and blue: painted repeatedly, but no single area
+  dominates. Hardly any red is visible.
+- **Busy edges.** A dense band of scattered pixels runs along all four edges
+  of the canvas. Pixel (1, 1), the first Morse default, lies in this band,
+  which explains why it was painted over during the first test.
+- **Quiet areas.** Scattered single paints reach most of the canvas, so the
+  quiet areas are smaller than in the one-minute run: the quietest pixel is
+  117 px from any activity, against 205 px then. Eight of the ten quietest
+  pixels lie in a strip above the bottom edge, between x = 1239 and 1526;
+  the other two lie on the right, below the web address.
+
+| Rank | x | y | Distance to nearest activity |
+|---|---|---|---|
+| 1 | 1489 | 383 | 117 px |
+| 2 | 1413 | 371 | 117 px |
+| 3 | 1482 | 898 | 116 px |
+| 4 | 1289 | 923 | 110 px |
+| 5 | 1435 | 916 | 106 px |
+| 6 | 1339 | 932 | 102 px |
+| 7 | 1239 | 933 | 99 px |
+| 8 | 1526 | 925 | 98 px |
+| 9 | 1486 | 848 | 95 px |
+| 10 | 1389 | 936 | 93 px |
+
+The Morse tools now default to the quietest pixel, (1489, 383).
 
 ## Contributing
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-## @file send_image.py
-## @brief Send an image to the Pixelpings IPv6 canvas.
+## @file keep_image.py
+## @brief Paint an image on the Pixelpings IPv6 canvas and keep it there.
 ##
 ## @details The script resizes an input image to fit the 1920x1080 canvas,
 ## converts visible pixels to IPv6 ping addresses, and submits them using
@@ -46,7 +46,7 @@
 ## `y` coordinates, then the red and green channels as two hexadecimal bytes,
 ## and the blue channel followed by a zero byte. Coordinates are zero-based
 ## and must remain within the canvas.
-"""Send an image to the Pixelpings IPv6 canvas."""
+"""Paint an image on the Pixelpings IPv6 canvas and keep it there."""
 
 import argparse
 import math
