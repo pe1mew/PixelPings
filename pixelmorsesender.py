@@ -8,10 +8,19 @@
 ##
 ## @par Input
 ## The message comes from one of three places, checked in this order:
-## 1. The `message` command-line arguments, joined with spaces.
+## 1. `--message TEXT` (or `-m TEXT`), or the text given as plain
+##    command-line arguments, which are joined with spaces.
 ## 2. A text file named with `--file`; line breaks count as word gaps.
 ## 3. An interactive prompt; each line entered is sent before the next prompt
 ##    appears. End the session with an empty line, Ctrl-D or Ctrl-C.
+##
+## @par Repeating
+## With `--repeat` (`-r`), a message from the command line or a file is sent
+## again and again until Ctrl-C. Between repetitions the pixel stays off for
+## `--pause` seconds (default: 7 dot lengths) on top of the 7-unit gap that
+## starts every message. The resulting silence of 14 dot lengths makes
+## `pixelmorsereceiver.py`, which ends a message after 10, put each
+## repetition on its own line.
 ##
 ## @par Processing flow
 ## 1. `main()` parses the options, checks the pixel position and speed, and
@@ -27,6 +36,8 @@
 ##    calls `send_state()` to ping the on or off address. `fping` runs in the
 ##    background, so a slow reply never holds back the next transition.
 ## 5. On Ctrl-C during a message, the pixel is set off before exiting.
+##    Output is line-buffered, so progress shows up immediately even when it
+##    is redirected to a file.
 ##
 ## @par Timing
 ## The dot length is `1.2 / WPM` seconds (PARIS standard, 50 dot lengths per
@@ -56,8 +67,9 @@ DEFAULT_X = 1  ##< Default pixel column.
 DEFAULT_Y = 1  ##< Default pixel row.
 DEFAULT_WPM = 3.0  ##< Default speed in words per minute.
 MAX_WPM = 6.0  ##< Highest speed allowed; a 200 ms dot at the 100 ms canvas update.
-DEFAULT_REPEAT = 2  ##< Pings sent per transition, as protection against loss.
-REPEAT_PERIOD_MS = 20  ##< Interval between repeated pings of one transition.
+DEFAULT_PINGS = 2  ##< Pings sent per transition, as protection against loss.
+PING_PERIOD_MS = 20  ##< Interval between the pings of one transition.
+DEFAULT_PAUSE_DOTS = 7  ##< Default extra silence between repetitions, in dots.
 ON_COLOUR = (255, 255, 255)  ##< Pixel colour while the signal is on.
 OFF_COLOUR = (0, 0, 0)  ##< Pixel colour while the signal is off.
 
@@ -169,7 +181,7 @@ def send_state(
     x: int,
     y: int,
     fping: str,
-    repeat: int,
+    pings: int,
     running: list[subprocess.Popen],
 ) -> None:
     """Ping the on or off address of the pixel without waiting for replies.
@@ -179,7 +191,7 @@ def send_state(
     @param x Pixel column.
     @param y Pixel row.
     @param fping Path to the fping executable.
-    @param repeat Number of pings to send for this transition.
+    @param pings Number of pings to send for this transition.
     @param running List of started fping processes; finished ones are removed
                    and the new one is added.
     @throws OSError If the fping process cannot be started.
@@ -192,8 +204,8 @@ def send_state(
                 fping,
                 "--ipv6",
                 "--quiet",
-                f"--count={repeat}",
-                f"--period={REPEAT_PERIOD_MS}",
+                f"--count={pings}",
+                f"--period={PING_PERIOD_MS}",
                 address,
             ],
             stdin=subprocess.DEVNULL,
@@ -210,7 +222,7 @@ def transmit(
     x: int,
     y: int,
     fping: str | None,
-    repeat: int,
+    pings: int,
 ) -> None:
     """Send a schedule of transitions at the right moments.
 
@@ -225,7 +237,7 @@ def transmit(
     @param y Pixel row.
     @param fping Path to the fping executable, or None to only print the
                  transitions (dry run).
-    @param repeat Number of pings to send per transition.
+    @param pings Number of pings to send per transition.
     @throws KeyboardInterrupt If interrupted with Ctrl-C.
     @throws OSError If an fping process cannot be started.
     """
@@ -239,10 +251,10 @@ def transmit(
             if fping is None:
                 print(f"{unit * dot:8.2f} s  {'on' if on else 'off'}")
             else:
-                send_state(on, prefix, x, y, fping, repeat, running)
+                send_state(on, prefix, x, y, fping, pings, running)
     except KeyboardInterrupt:
         if fping is not None:
-            send_state(False, prefix, x, y, fping, repeat, running)
+            send_state(False, prefix, x, y, fping, pings, running)
         raise
     finally:
         for process in running:
@@ -255,6 +267,9 @@ def send_text(
     fping: str | None,
 ) -> None:
     """Encode and send one message, reporting what is sent.
+
+    With `args.repeat` the message is sent again after every `args.pause`
+    seconds of silence, until interrupted.
 
     @param text Message text.
     @param args Parsed command-line options.
@@ -286,9 +301,19 @@ def send_text(
     print(
         f"Sending {sent_text!r} at {args.wpm:g} WPM to pixel "
         f"({args.x}, {args.y}): {len(transitions)} transitions, "
-        f"{duration:.1f} s."
+        f"{duration:.1f} s"
+        + (", repeating until Ctrl-C." if args.repeat else ".")
     )
-    transmit(transitions, dot, args.prefix, args.x, args.y, fping, args.repeat)
+    pause = args.pause if args.pause is not None else DEFAULT_PAUSE_DOTS * dot
+    count = 0
+    while True:
+        count += 1
+        if args.repeat:
+            print(f"[{time.strftime('%H:%M:%S')}] Sending #{count}.")
+        transmit(transitions, dot, args.prefix, args.x, args.y, fping, args.pings)
+        if not args.repeat:
+            break
+        time.sleep(pause)
     print("Done.")
 
 
@@ -303,7 +328,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "message",
         nargs="*",
-        help="text to send; without it and without --file, prompt for lines",
+        help="text to send; without it and without --message or --file, "
+        "prompt for lines",
+    )
+    parser.add_argument(
+        "-m", "--message", dest="message_option", metavar="TEXT",
+        help="text to send, as an alternative to giving it as plain arguments",
     )
     parser.add_argument(
         "--file", type=Path, help="send the contents of this text file"
@@ -327,9 +357,18 @@ def main(argv: list[str] | None = None) -> int:
         f"(default: Pixelpings, {PIXELPINGS_PREFIX})",
     )
     parser.add_argument(
-        "--repeat", type=int, default=DEFAULT_REPEAT,
+        "-r", "--repeat", action="store_true",
+        help="keep sending the message until Ctrl-C (not with the prompt)",
+    )
+    parser.add_argument(
+        "--pause", type=float, metavar="SECONDS",
+        help="extra silence between repetitions "
+        f"(default: {DEFAULT_PAUSE_DOTS} dot lengths)",
+    )
+    parser.add_argument(
+        "--pings", type=int, default=DEFAULT_PINGS,
         help="pings per transition, against packet loss "
-        f"(default: {DEFAULT_REPEAT})",
+        f"(default: {DEFAULT_PINGS})",
     )
     parser.add_argument(
         "--fping", default="fping",
@@ -340,15 +379,27 @@ def main(argv: list[str] | None = None) -> int:
         help="print the transitions with their times instead of sending",
     )
     args = parser.parse_args(argv)
+    sys.stdout.reconfigure(line_buffering=True)
 
+    if args.message_option is not None:
+        if args.message:
+            parser.error("give the message either with --message or as "
+                         "plain arguments, not both")
+        args.message = [args.message_option]
     if args.message and args.file:
         parser.error("give either a message or --file, not both")
     if not (0 <= args.x < WIDTH and 0 <= args.y < HEIGHT):
         parser.error(f"pixel must be within the {WIDTH}x{HEIGHT} canvas")
     if not math.isfinite(args.wpm) or not 0 < args.wpm <= MAX_WPM:
         parser.error(f"wpm must be greater than 0 and at most {MAX_WPM:g}")
-    if not 1 <= args.repeat <= 5:
-        parser.error("repeat must be between 1 and 5")
+    if not 1 <= args.pings <= 5:
+        parser.error("pings must be between 1 and 5")
+    if args.pause is not None and (
+        not math.isfinite(args.pause) or args.pause < 0
+    ):
+        parser.error("pause must be a finite number of seconds, 0 or more")
+    if args.repeat and not (args.message or args.file):
+        parser.error("--repeat needs a message or --file")
 
     fping = None
     if not args.dry_run:

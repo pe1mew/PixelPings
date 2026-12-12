@@ -182,16 +182,22 @@ disappears:
 ### Sending
 
 ```sh
-python3 pixelmorsesender.py "CQ CQ TEST"            # message on the command line
-python3 pixelmorsesender.py --file message.txt      # contents of a file
-python3 pixelmorsesender.py                         # prompt: one message per line
-python3 pixelmorsesender.py --x 500 --y 300 --wpm 6 "SOS"
+./pixelmorsesender.py "CQ CQ TEST"                  # message on the command line
+./pixelmorsesender.py --message "CQ CQ TEST"        # the same, with -m/--message
+./pixelmorsesender.py --file message.txt            # contents of a file
+./pixelmorsesender.py                               # prompt: one message per line
+./pixelmorsesender.py --x 500 --y 300 --wpm 6 "SOS"
+./pixelmorsesender.py -r -m "CQ CQ TEST"            # keep sending until Ctrl-C
 ```
 
-The defaults are pixel (1, 1) and 3 WPM; `--wpm` accepts up to 6. Each
-colour change is pinged twice (`--repeat`), 20 ms apart, in case one is
-lost. `--dry-run` prints the timing instead of sending. Ctrl-C during a
-message turns the pixel off before exiting.
+The defaults are pixel (1, 1) and 3 WPM; `--wpm` accepts up to 6. With
+`-r`/`--repeat` the message (from the command line or a file) is sent again
+and again until Ctrl-C. Between repetitions the pixel stays off for 14 dot
+lengths, so the receiver puts each repetition on its own line; `--pause
+SECONDS` changes the extra 7 of those. Each colour change is pinged twice
+(`--pings`), 20 ms apart, in case one is lost. `--dry-run` prints the timing
+instead of sending. Ctrl-C during a message turns the pixel off before
+exiting.
 
 ### Receiving
 
