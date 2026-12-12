@@ -56,3 +56,7 @@ coverage.xml
 
 # Project output: heatmaps from pixelheatmap.py
 heatmap-*.png
+
+# Local images: the folder is kept, its contents are not
+images/*
+!images/.gitkeep
