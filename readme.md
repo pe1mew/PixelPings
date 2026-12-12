@@ -5,7 +5,7 @@ that you paint by pinging IPv6 addresses. Each address encodes a pixel's
 position and colour. Anyone watching the website sees the canvas change
 live.
 
-This repository holds tools for painting the canvas, and three experiments
+This repository holds tools for painting the canvas, and four experiments
 that use it in other ways:
 
 1. [Measuring the server](#experiment-1-measuring-the-server): what limits
@@ -14,6 +14,8 @@ that use it in other ways:
    sending text by blinking a single pixel black and white.
 3. [Canvas activity heatmap](#experiment-3-canvas-activity-heatmap): which
    parts of the canvas people paint, and which pixels stay quiet.
+4. [File transfer over the canvas](#experiment-4-file-transfer-over-the-canvas):
+   sending any file between two parties, hidden in scattered pixels.
 
 ## Contents
 
@@ -24,24 +26,28 @@ that use it in other ways:
 | `pixelmorsesender.py` | Send a message in Morse code over one pixel. |
 | `pixelmorsereceiver.py` | Watch one pixel and decode its Morse code. |
 | `pixelheatmap.py` | Record canvas activity, list quiet pixels, save a heatmap. |
+| `pixeltransfer.py` | Transfer files between two parties over the canvas. |
 | `pixelMorse.md` | Specification of the Morse code signalling. |
-| `pixelTransfer.md` | Specification of file transfer over the canvas (draft, not implemented). |
+| `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phase 1 implemented). |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
+| `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
 
 ## Requirements
 
 - IPv6 connectivity, to send pings. Watching the canvas works over IPv4 too.
-- `fping`, for every tool that sends pings.
-- Pillow, for `send_image.py`, `keep_image.py` and the tests. The Morse and
-  heatmap tools need only the Python standard library.
+- `fping`, for every tool that sends pings. `pixeltransfer.py` uses an
+  ICMPv6 socket instead when it can, and needs `fping` only as a fallback.
+- Pillow, for `send_image.py`, `keep_image.py`, `pixeltransfer.py` and the
+  tests. The Morse and heatmap tools need only the Python standard library.
+- `cryptography`, for `pixeltransfer.py` and its tests.
 
 On Debian/Ubuntu, install the dependencies with apt. This avoids installing
 Python packages into the externally managed system environment:
 
 ```sh
-sudo apt install fping python3-pil
+sudo apt install fping python3-pil python3-cryptography
 ```
 
 For a virtual environment instead, install `python3-full`, create the
@@ -320,6 +326,77 @@ The busiest pixel was again (0, 0), painted 1,376 times.
 | 10 | 1389 | 936 | 93 px |
 
 The Morse tools now default to the quietest pixel, (1489, 383).
+
+## Experiment 4: file transfer over the canvas
+
+**Question:** can two parties exchange files of any type over the canvas,
+faster than Morse code and hard for others to read along?
+
+`pixeltransfer.py` implements phase 1 of the specification in
+[pixelTransfer.md](pixelTransfer.md). Each pixel carries 3 bytes in its
+colour. 64 pixels form a frame with a CRC, and the frames' pixels are
+scattered over the canvas in a pseudo-random pattern that only the two
+parties can compute from a shared seed. The parties identify each other
+with Ed25519 keys in a signed handshake. The receiver acknowledges what it
+has; the sender repaints damaged pixels and resends lost frames. Phase 1
+sends the data in the clear; encryption is phase 2, not yet implemented.
+
+### Preparing
+
+Each party creates a key pair and gives the public key file to the other,
+who checks its fingerprint. One party creates the seed file and gives a
+copy to the other, by a channel others cannot read:
+
+```sh
+./pixeltransfer.py keygen keys/peer-a          # keys/peer-a and keys/peer-a.pub
+./pixeltransfer.py fingerprint keys/peer-a.pub
+./pixeltransfer.py seedgen keys/seed
+```
+
+### Transferring
+
+The two parties need different /64 networks, because the rate limit
+applies per sending /64. The receiver listens, then the sender connects:
+
+```sh
+# peer B, receives into the directory downloads
+./pixeltransfer.py listen --seed-file keys/seed --key keys/peer-b \
+    --peer-key keys/peer-a.pub --dir downloads
+
+# peer A, sends two files
+./pixeltransfer.py send --seed-file keys/seed --key keys/peer-a \
+    --peer-key keys/peer-b.pub report.pdf photo.jpg
+```
+
+Both show progress on a status line and log each step. Received files are
+written as `<name>.part` and renamed only when their SHA-256 hash matches
+the one the sender signed. Existing files are not replaced unless `listen`
+gets `--overwrite`. `--region X,Y,W,H` limits the transfer to part of the
+canvas; both parties must give the same region.
+
+The tool sends pings through an unprivileged ICMPv6 socket if the system
+allows it (the user's group must be in `net.ipv4.ping_group_range`), else
+through a raw socket (as root), else with `fping`.
+
+### Results
+
+**Speed.** At 95 pixels per second, a frame carries 175 file bytes, so the
+maximum is about 260 bytes per second: 1 MB takes about an hour. This is
+about 500 times faster than Morse code at 6 WPM.
+
+**Simulation.** `test_pixeltransfer.py` runs both parties against a
+simulated server with the real rate limit and 100 ms batching, and makes it
+drop pings and paint over pixels at random. Results of trial runs
+(12 December 2026):
+
+| Damage per pixel sent | Result |
+|---|---|
+| None | 20 kB at 253 bytes/s; no frames resent. |
+| 3% of pings lost, 2% painted over | 8 kB at 230 bytes/s; repaired pixels only, no frames resent. |
+| 8% lost, 5% painted over (about 10% of frames damaged, the specification's target) | 8 of 8 runs correct, with 1 to 8 frames resent per 3 kB. |
+| 15% lost, 10% painted over | 7 of 8 runs correct; in one, a message was lost more than 10 times and the transfer stopped. |
+
+**Live test.** Not done yet.
 
 ## Contributing
 

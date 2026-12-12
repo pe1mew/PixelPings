@@ -1,0 +1,288 @@
+"""Tests for pixeltransfer.py, including transfers over a simulated canvas."""
+
+import os
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+import pixeltransfer as pt
+
+SEED = b"0123456789abcdef0123456789abcdef"  # test seed, 32 bytes
+EPOCH = 1_800_000_000.0  # wall clock at simulated time 0
+
+
+class FakeCanvas:
+    """A simulated Pixelpings server.
+
+    It applies a token bucket per sender (100 px/s, burst 500), drops pings
+    at random, paints over pixels at random, and publishes the changes as
+    one batch per tick.
+    """
+
+    def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0) -> None:
+        self.rng = random.Random(seed)
+        self.loss = loss
+        self.overwrite = overwrite
+        self.rgb = bytearray(bytes((0x0B, 0x10, 0x26)) * pt.PIXELS)
+        self.batch = bytearray()
+        self.noise: list[int] = []
+        self.buckets: dict[int, tuple[float, float]] = {}
+        self.dropped = 0
+
+    def set(self, position: int, colour: bytes) -> None:
+        self.rgb[3 * position:3 * position + 3] = colour
+        self.batch += position.to_bytes(3, "big") + colour
+
+    def paint(self, sender: int, pixels: list, now: float) -> None:
+        tokens, last = self.buckets.get(sender, (500.0, now))
+        tokens = min(500.0, tokens + 100.0 * (now - last))
+        for position, colour in pixels:
+            if tokens < 1:
+                self.dropped += 1
+                continue
+            tokens -= 1
+            if self.rng.random() < self.loss:
+                continue
+            self.set(position, colour)
+            if self.rng.random() < self.overwrite:
+                self.noise.append(position)
+        self.buckets[sender] = (tokens, now)
+
+    def flush(self) -> bytes:
+        for position in self.noise:
+            self.set(position, bytes(self.rng.randrange(256) for _ in range(3)))
+        self.noise.clear()
+        data = bytes(self.batch)
+        self.batch.clear()
+        return data
+
+
+def simulate(peers: list, canvas: FakeCanvas, clock: list, limit: float) -> float:
+    """Run peers against the canvas until both finish or the time is up."""
+    for peer in peers:
+        peer.on_snapshot(bytes(canvas.rgb), 0.0)
+    now = 0.0
+    while now < limit and not all(peer.finished for peer in peers):
+        clock[0] = now
+        for number, peer in enumerate(peers):
+            canvas.paint(number, peer.tick(now), now)
+        data = canvas.flush()
+        for peer in peers:
+            peer.on_px(data, now)
+        now = round(now + pt.TICK, 6)
+    return now
+
+
+class TransferSetup:
+    """Two peers with fresh keys, a sender directory and a receiver directory."""
+
+    def __init__(self, files: dict[str, bytes], wrong_key: bool = False,
+                 existing: dict[str, bytes] | None = None) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.source = root / "source"
+        self.target = root / "target"
+        self.source.mkdir()
+        self.target.mkdir()
+        for name, data in files.items():
+            (self.source / name).write_bytes(data)
+        for name, data in (existing or {}).items():
+            (self.target / name).write_bytes(data)
+        key_a, key_b = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        expected_a = Ed25519PrivateKey.generate() if wrong_key else key_a
+        self.clock = [0.0]
+        self.logs: list[str] = []
+        wall = lambda: EPOCH + self.clock[0]  # noqa: E731
+        self.sender = pt.Peer(
+            True, SEED, key_a, pt.public_raw(key_b.public_key()),
+            files=[self.source / name for name in files],
+            log=lambda text: self.logs.append("A " + text), wall=wall,
+        )
+        self.receiver = pt.Peer(
+            False, SEED, key_b, pt.public_raw(expected_a.public_key()),
+            download_dir=self.target, log=lambda text: self.logs.append("B " + text),
+            wall=wall,
+        )
+
+    def run(self, canvas: FakeCanvas, limit: float) -> float:
+        return simulate([self.sender, self.receiver], canvas, self.clock, limit)
+
+    def close(self) -> None:
+        self.tmp.cleanup()
+
+
+class PositionTests(unittest.TestCase):
+    def test_spec_test_vectors(self) -> None:
+        key = pt.bootstrap_key(b"example seed")
+        self.assertEqual(
+            key.hex(), "6bda6d73174c51e2eeaa27264b2ebd61408e9e61c87a8bfb7218739e9ca74095"
+        )
+        expected = {
+            0: [(920, 975), (1666, 1078), (1042, 959), (188, 128), (1522, 922),
+                (1774, 1075), (846, 984), (22, 271)],
+            1: [(1125, 231), (585, 370), (515, 976), (1789, 92), (599, 576),
+                (631, 630), (1009, 956), (69, 41)],
+        }
+        for direction, points in expected.items():
+            stream = pt.PositionStream(key, direction, (0, 0, pt.WIDTH, pt.HEIGHT))
+            got = [divmod(stream.next_position(), pt.WIDTH)[::-1] for _ in range(8)]
+            self.assertEqual(got, points)
+
+    def test_directions_never_share_a_pixel(self) -> None:
+        key = pt.bootstrap_key(SEED)
+        region = (100, 50, 600, 400)
+        forward = pt.PositionStream(key, 0, region)
+        backward = pt.PositionStream(key, 1, region)
+        first = {forward.next_position() for _ in range(5000)}
+        second = {backward.next_position() for _ in range(5000)}
+        self.assertFalse(first & second)
+        for position in first | second:
+            y, x = divmod(position, pt.WIDTH)
+            self.assertTrue(100 <= x < 700 and 50 <= y < 450)
+
+    def test_no_reuse_within_exclusion(self) -> None:
+        stream = pt.PositionStream(pt.bootstrap_key(SEED), 0, (0, 0, 512, 256))
+        positions = [stream.next_position() for _ in range(pt.REUSE_EXCLUSION + 1)]
+        self.assertEqual(len(set(positions)), len(positions))
+
+    def test_region_checks(self) -> None:
+        self.assertIsNone(pt.check_region((0, 0, pt.WIDTH, pt.HEIGHT)))
+        self.assertIsNotNone(pt.check_region((0, 0, 100, 100)))
+        self.assertIsNotNone(pt.check_region((1800, 0, 400, 400)))
+
+
+class FrameTests(unittest.TestCase):
+    def test_round_trip(self) -> None:
+        data = pt.encode_frame(pt.DATA, 42, 3, b"hello")
+        self.assertEqual(len(data), pt.FRAME_BYTES)
+        self.assertEqual(pt.decode_frame(data, 42), (pt.DATA, 3, b"hello"))
+
+    def test_damage_wrong_index_and_empty_area_are_rejected(self) -> None:
+        data = bytearray(pt.encode_frame(pt.DATA, 7, 0, b"x" * pt.BODY_BYTES))
+        self.assertIsNone(pt.decode_frame(bytes(data), 8))
+        data[100] ^= 1
+        self.assertIsNone(pt.decode_frame(bytes(data), 7))
+        self.assertIsNone(pt.decode_frame(bytes(pt.FRAME_BYTES), 0))
+
+    def test_body_too_long(self) -> None:
+        with self.assertRaises(ValueError):
+            pt.encode_frame(pt.DATA, 0, 0, bytes(pt.BODY_BYTES + 1))
+
+    def test_ack_round_trip(self) -> None:
+        body = pt.encode_ack(10, [11, 12, 50, 138, 139, 5])
+        self.assertEqual(len(body), 20)
+        self.assertEqual(pt.decode_ack(body), (10, {11, 12, 50, 138}))
+
+
+class FileTests(unittest.TestCase):
+    def test_safe_name(self) -> None:
+        self.assertEqual(pt.safe_name(b"../../etc/passwd", 1), "passwd")
+        self.assertEqual(pt.safe_name(b"..\\x\\report.pdf", 1), "report.pdf")
+        self.assertEqual(pt.safe_name(b".hidden", 1), "hidden")
+        self.assertEqual(pt.safe_name(b"a\x00b\x1fc", 1), "abc")
+        self.assertEqual(pt.safe_name(b"..", 3), "transfer-3")
+
+    def test_seed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "seed"
+            for content in (b"x" * 20, b"x" * 20 + b"\n", b"x" * 20 + b"\r\n"):
+                path.write_bytes(content)
+                if os.name == "posix":
+                    path.chmod(0o600)
+                self.assertEqual(pt.read_seed(path), b"x" * 20)
+            path.write_bytes(b"short\n")
+            with self.assertRaises(ValueError):
+                pt.read_seed(path)
+
+    def test_keygen_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "peer-a"
+            printed = pt.keygen(path, "test")
+            private = pt.load_private_key(path)
+            public = pt.load_public_key(Path(str(path) + ".pub"))
+            self.assertEqual(pt.public_raw(private.public_key()), pt.public_raw(public))
+            self.assertEqual(printed, pt.fingerprint(public))
+            self.assertTrue(printed.startswith("SHA256:"))
+            with self.assertRaises(FileExistsError):
+                pt.keygen(path, "test")
+
+    def test_prefix_groups(self) -> None:
+        self.assertEqual(pt.prefix_groups("2001:678:ed0:1225::/64"), "2001:678:ed0:1225")
+
+
+class SimulatedTransferTests(unittest.TestCase):
+    def test_clean_transfer_of_several_files(self) -> None:
+        rng = random.Random(1)
+        files = {
+            "random.bin": bytes(rng.randrange(256) for _ in range(5000)),
+            "empty.txt": b"",
+            "exact.bin": bytes(range(256)) * 2 + bytes(pt.CHUNK_BYTES * 3 - 512),
+        }
+        setup = TransferSetup(files)
+        self.addCleanup(setup.close)
+        took = setup.run(FakeCanvas(1), 600)
+        self.assertTrue(setup.sender.finished, setup.logs)
+        self.assertEqual(setup.sender.exit_code, 0, setup.logs)
+        self.assertEqual(setup.receiver.exit_code, 0, setup.logs)
+        for name, data in files.items():
+            self.assertEqual((setup.target / name).read_bytes(), data, name)
+        self.assertEqual(setup.sender.stats["sent_ok"], 3)
+        self.assertEqual(setup.sender.stats["resent"], 0)
+        # 5,525 bytes at about 260 bytes/s, plus handshake and confirmations.
+        self.assertLess(took, 60)
+
+    def test_throughput_without_losses(self) -> None:
+        data = os.urandom(20000)
+        setup = TransferSetup({"big.bin": data})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(2), 600)
+        self.assertEqual((setup.target / "big.bin").read_bytes(), data)
+        line = next(text for text in setup.logs if text.startswith("A Sent big.bin"))
+        rate = float(line.split("(")[1].split()[0])
+        self.assertGreater(rate, 240, line)
+
+    def test_transfer_with_ping_loss_and_overwrites(self) -> None:
+        data = os.urandom(8000)
+        setup = TransferSetup({"lossy.bin": data})
+        self.addCleanup(setup.close)
+        canvas = FakeCanvas(3, loss=0.03, overwrite=0.02)
+        setup.run(canvas, 900)
+        self.assertEqual(setup.sender.exit_code, 0, setup.logs)
+        self.assertEqual((setup.target / "lossy.bin").read_bytes(), data)
+        self.assertGreater(setup.sender.stats["repairs"], 0)
+        self.assertEqual(canvas.dropped, 0)
+
+    def test_damage_at_the_spec_limit_needs_retransmissions(self) -> None:
+        # About 13% of pixels go wrong; after repairs about 10% of frames
+        # are still damaged, the limit of NFR-2.
+        data = os.urandom(3000)
+        setup = TransferSetup({"heavy.bin": data})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(4, loss=0.08, overwrite=0.05), 600)
+        self.assertEqual(setup.sender.exit_code, 0, setup.logs)
+        self.assertEqual(setup.receiver.exit_code, 0, setup.logs)
+        self.assertGreater(setup.sender.stats["resent"], 0)
+        self.assertEqual((setup.target / "heavy.bin").read_bytes(), data)
+
+    def test_unknown_key_is_refused(self) -> None:
+        setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(5), pt.HANDSHAKE_TIMEOUT + 5)
+        self.assertEqual(setup.sender.exit_code, 1)
+        self.assertFalse((setup.target / "secret.bin").exists())
+        self.assertTrue(any("Refused authentication" in text for text in setup.logs), setup.logs)
+
+    def test_existing_file_is_not_overwritten(self) -> None:
+        setup = TransferSetup({"keep.txt": b"new"}, existing={"keep.txt": b"old"})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(6), 300)
+        self.assertEqual((setup.target / "keep.txt").read_bytes(), b"old")
+        self.assertEqual(setup.sender.exit_code, 1)
+        self.assertTrue(any("file exists" in text for text in setup.logs), setup.logs)
+
+
+if __name__ == "__main__":
+    unittest.main()

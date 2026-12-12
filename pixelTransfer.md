@@ -1,6 +1,7 @@
 # pixelTransfer: file transfer over the Pixelpings canvas
 
-**Status:** draft specification, not implemented.
+**Status:** draft specification. Phase 1 is implemented in
+`pixeltransfer.py`; phase 2 is not.
 
 This document specifies how two parties exchange files of any type over the
 Pixelpings canvas (https://pixelpings.ffmuc.net/). Data is coded in pixel
@@ -72,7 +73,7 @@ are files; the tool takes their paths as arguments (section 8).
 | Seed | Seed file, the same on both sides | Determines where the handshake pixels are, and in phase 1 also the data pixels. `seedgen` creates one with 256 random bits. |
 | Own key pair | Private key file of each peer | Proves the peer's identity. |
 | Peer's public key | Public key file of the other peer | The only key a peer accepts, as with an entry in SSH's `known_hosts`. |
-| Region (optional) | None: an option | The part of the canvas to use. The default is the whole canvas. |
+| Region (optional) | None: an option | The part of the canvas to use. The default is the whole canvas. It must be the same on both sides, because the handshake positions depend on it. |
 
 ## 5. Use cases
 
@@ -116,7 +117,7 @@ are files; the tool takes their paths as arguments (section 8).
 |---|---|
 | NFR-1 | Throughput: at least 240 bytes/s of file data with no losses (section 10). |
 | NFR-2 | Robustness: complete a transfer correctly with up to 10% of frames lost or damaged. |
-| NFR-3 | Platform: Python 3.10 or later on Linux, with IPv6. The only package needed is `cryptography`. |
+| NFR-3 | Platform: Python 3.10 or later on Linux, with IPv6. Packages: `cryptography`, and Pillow to decode the canvas snapshot. |
 | NFR-4 | Resources: under 50 MB of memory, and under 10% of one CPU core at the server's current update rate. |
 | NFR-5 | Interoperability: two implementations of this document work together. The test vectors in section 22 are normative. |
 
@@ -382,7 +383,8 @@ Selective-repeat ARQ, per direction, over frame indices:
   128. Its base is the lowest frame index not yet received, but never lower
   than the latest floor it has seen.
 - **ACK body** (20 bytes): base, uint32 (4), then a 128-bit bitmap (16) in
-  which bit i is set if frame base + 1 + i was received.
+  which bit i is set if frame base + 1 + i was received. Bit i is the bit
+  `0x80 >> (i mod 8)` of bitmap byte `floor(i / 8)`.
 - **When to acknowledge.** A peer sends an ACK at most every 2 s, and only
   if it has received reliable frames since its last ACK.
 - **Lost frames.** The sender treats a frame as lost when three later frames
@@ -514,8 +516,9 @@ verification, and a signature cannot be reflected to the other role.
   encodes.
 - **Permissions:** the tool refuses a private key or seed file that other
   users can read, as SSH does.
-- **Fingerprint:** shown as `SHA256:<base64 of SHA-256(raw public key)>`,
-  the same form as `ssh-keygen -l`. Peers compare fingerprints over a
+- **Fingerprint:** `SHA256:` followed by the unpadded base64 SHA-256 of
+  the OpenSSH public key blob (the base64 field of the `.pub` line,
+  decoded). This is exactly what `ssh-keygen -l` shows. Peers compare fingerprints over a
   second channel before their first transfer.
 
 ### 17.2 Phase 1
@@ -591,6 +594,17 @@ and 167 in phase 2. Only the last chunk may be shorter.
 1 = hash wrong). The receiver writes into `<name>.part` and renames the file
 only when the hash is correct. If the hash is wrong, the transfer fails;
 version 1 does not try to find the bad chunks.
+
+**Finished transfers.** After FILE-DONE, the sender stops resending the
+DATA of that transfer, even if some of it was never acknowledged: the peer
+already has the whole file.
+
+**Closing.** After the last file, the initiator sends CLOSE and stops when
+it is acknowledged. If that takes more than 30 s, or CLOSE is lost more
+than 10 times, it stops anyway, without an error. The responder stops 5 s
+after receiving CLOSE. If CLOSE never arrives, it stops 60 s after the last
+valid frame: without an error if no file is being received, with an error
+otherwise.
 
 **File names.** The receiver keeps only the last path component, and drops
 control characters and a leading dot. If the name is empty, it uses
@@ -672,11 +686,11 @@ direction 1 the odd ones.
 
 1. **Unit tests:** the position generator against section 22, the frame
    coding with damaged bytes, and the ARQ logic with lost and reordered
-   frames.
+   frames. Done for phase 1 in `test_pixeltransfer.py`.
 2. **Simulated canvas:** an in-process server with a token bucket (100/s,
    burst 500), 100 ms batching, random ping loss and random overwrites.
-   Measure throughput and check that every file arrives intact at 0%, 5%
-   and 20% loss.
+   Measure throughput and check that every file arrives intact at
+   increasing damage. Done for phase 1; the results are in the readme.
 3. **Live test:** two hosts, each sending from its own /64, transfer a
    1 kB and a 100 kB file in both directions, in phase 1 and in phase 2.
    First check with `send_image.py` that pings from both networks reach
@@ -696,5 +710,7 @@ direction 1 the odd ones.
   users painting is unknown. Measure the share of damaged frames in a live
   run, for the whole canvas and for a quiet region.
 - **Server changes.** The 100 ms interval and the rate limits were measured
-  or read on 12 December 2026. An implementation should read `/api/config`
-  at startup and refuse to run if the limits are lower than it assumes.
+  or read on 12 December 2026. `pixeltransfer.py` reads `/api/config` at
+  startup: it takes the address prefix from it, refuses a canvas of another
+  size, and stays 5% below the server's rate limit. The update interval is
+  not published there and is not checked.
