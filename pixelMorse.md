@@ -39,6 +39,18 @@ every on and off time rounded to a multiple of 100 ms.
 - **Idle state.** Off. The sender sets the pixel to off before the first
   character and after the last one.
 
+## Messages
+
+- **Start.** A message starts with an off ping, followed by 7 T of silence
+  before the first character, so a receiver always sees at least a word gap
+  before it.
+- **End.** Silence of 10 T or more ends a message. A receiver starts a new
+  line of text there.
+- **Repeated messages.** A sender that repeats a message leaves at least
+  10 T of silence between repetitions, so a receiver keeps them apart.
+  `pixelmorsesender.py --repeat` leaves 14 T: an extra pause of 7 T
+  (`--pause`) plus the 7 T at the start of every message.
+
 ## Timing
 
 Timing follows standard Morse, with the unit *T* as the dot length:
@@ -67,6 +79,10 @@ T (seconds) = 1.2 / WPM
 
 Implementations must reject `T < 150 ms` (above 8 WPM).
 
+`pixelmorsesender.py` is stricter than this specification: it defaults to
+3 WPM (T = 400 ms) and accepts at most 6 WPM, which keeps a margin for
+network jitter.
+
 The rate limit is not the constraint at these speeds. The word "PARIS " has
 14 dots and dashes, which is 28 pings, so 6 WPM needs about 2.8 pings/s
 against the 100 px/s allowance. The rate limit alone would allow about
@@ -75,9 +91,11 @@ against the 100 px/s allowance. The rate limit alone would allow about
 ## Reliability
 
 - **Ping loss.** A lost ping leaves the pixel stuck in the wrong state. The
-  sender may send each transition ping twice, about 10 ms apart. Both copies
-  land in the same update window, so the repeat is harmless. This doubles the
-  ping cost, which is still far within the rate limit.
+  sender may send each transition ping more than once.
+  `pixelmorsesender.py` sends two by default (`--pings`), 20 ms apart. A
+  repeated ping sets the colour the pixel already has, so viewers see a single
+  change; in a live test the stream showed each transition once. Two pings
+  double the ping cost, which is still far within the rate limit.
 - **Overwrites.** Other users can paint the same pixel. Pick a coordinate in
   a quiet area of the canvas. A receiver should treat any colour other than
   white or black as off.
@@ -89,11 +107,24 @@ against the 100 px/s allowance. The rate limit alone would allow about
 
 A receiver subscribes to `/api/events`, takes the starting colour of the
 pixel from the `snapshot` event, and records the time of each `px` message
-that changes the pixel. On times are classified as a dot below 2 T and a
-dash otherwise. Off times are classified as a gap within a character below
-2 T, a gap between characters below 5 T, and a gap between words otherwise.
-The receiver should estimate T from the observed dot lengths rather than
-assume it.
+that changes the pixel.
+
+- **Starting colour.** The snapshot does not say since when the pixel has
+  had its colour, so the receiver must not time it: timing starts at the
+  first change after the snapshot. Timing from the snapshot itself turns a
+  white pixel into a false dash in front of the first character.
+- **On times.** A dot below 2 T, a dash from 2 T. On times far longer than a
+  dash (above 6 T) are noise, for example another user painting the pixel
+  white.
+- **Off times.** Below 2 T a gap within a character, from 2 T a gap between
+  characters, from 5 T a gap between words, and from 10 T the end of the
+  message.
+- **Speed.** The receiver should estimate T from the observed timings rather
+  than assume it. `pixelmorsereceiver.py` re-estimates T after every element
+  from its recent dots, dashes and gaps within characters. Until it has seen
+  both a dot and a dash, a single on time is ambiguous (0.6 s is a 6 WPM dash
+  or a 2 WPM dot), so the first character of a message can be decoded
+  wrongly.
 
 ## Open points
 

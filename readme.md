@@ -53,7 +53,11 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-Run the tests with `python3 -m unittest test_send_image`.
+The scripts are executable: run them as `./send_image.py` from this
+directory, or as `python3 send_image.py` with a specific Python, such as
+the one in your virtual environment.
+
+Run the tests with `python3 -m unittest`.
 
 ## How painting works
 
@@ -77,7 +81,7 @@ to viewers at `/api/events`.
 `send_image.py` paints an image onto the canvas once:
 
 ```sh
-python3 send_image.py images/baaa.png --x 100 --y 100
+./send_image.py images/baaa.png --x 100 --y 100
 ```
 
 Set the image's top-left position with `--x` and `--y`. `--width` and
@@ -202,8 +206,8 @@ exiting.
 ### Receiving
 
 ```sh
-python3 pixelmorsereceiver.py                         # decoded text on screen
-python3 pixelmorsereceiver.py --output received.txt   # text to a file, status on screen
+./pixelmorsereceiver.py                               # decoded text on screen
+./pixelmorsereceiver.py --output received.txt         # text to a file, status on screen
 ```
 
 The receiver uses the same defaults as the sender. With `--output` the
@@ -253,8 +257,8 @@ lengths or more ends a message and starts a new line.
 are safe to use for Morse code?
 
 ```sh
-python3 pixelheatmap.py                  # 30 minutes, top 10, heatmap-YYYYMMDD-HHMM.png
-python3 pixelheatmap.py --minutes 60 --top 20 --output busy.png
+./pixelheatmap.py                  # 30 minutes, top 10, heatmap-YYYYMMDD-HHMM.png
+./pixelheatmap.py --minutes 60 --top 20 --output busy.png
 ```
 
 `pixelheatmap.py` records the live event stream (30 minutes by default) and
