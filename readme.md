@@ -131,20 +131,28 @@ its 100 ms timeout, even though the requests were submitted.
 ## Keeping an image on the canvas
 
 Other people paint over your image. `keep_image.py` paints an image like
-`send_image.py`, and with `--canvas-url` it then keeps it in place: it
-reads the canvas again and again, and repaints every pixel that differs
-from the image, until you stop it with Ctrl-C.
+`send_image.py`, and can then keep it in place until you stop it with
+Ctrl-C, in one of two ways:
+
+- **`--live`** follows the server's live feed and repaints a pixel as soon
+  as someone paints over it, usually within a second. It needs no
+  downloads after the start. This is the better choice in most cases.
+- **`--canvas-url URL`** downloads a snapshot of the whole canvas every
+  `--interval` seconds (default 5) and repaints the pixels that differ.
 
 ```sh
 # paint once, like send_image.py
 ./keep_image.py logo.png --x 100 --y 100
 
-# paint, then keep repairing every 5 seconds
-./keep_image.py logo.png --x 100 --y 100 --canvas-url SNAPSHOT_URL
+# paint, then repair every pixel as soon as it is painted over
+./keep_image.py logo.png --x 100 --y 100 --live
 
 # the same, with the pings spread over two /64s
-./keep_image.py logo.png --x 100 --y 100 --source vlan30,vlan31 \
-    --canvas-url SNAPSHOT_URL
+./keep_image.py logo.png --x 100 --y 100 --live --source vlan30,vlan31
+
+# repair from a snapshot every 5 seconds instead
+./keep_image.py logo.png --x 100 --y 100 \
+    --canvas-url https://pixelpings.ffmuc.net/api/canvas.png
 ```
 
 ### Options
@@ -157,8 +165,10 @@ from the image, until you stop it with Ctrl-C.
 | `--scale PERCENT` | 100 | Scales the width and height above. |
 | `--fuzz` | off | Send pixels, and each pass's repairs, in random order instead of row by row. |
 | `--source ADDRESS\|INTERFACE` | chosen by the system | Send the pings from this IPv6 address, or from the stable global address of this interface (Linux). Repeat it, or separate values with commas, to spread the pings over several /64s ([below](#sending-from-several-64s)). |
-| `--canvas-url URL` | none | URL of a snapshot image of the whole canvas. Without it, the script paints once and stops. |
-| `--interval SECONDS` | 5 | Time between two reads of the snapshot. |
+| `--live` | off | Keep the image by following the live feed ([below](#following-the-live-feed)). |
+| `--server URL` | `https://pixelpings.ffmuc.net` | Server whose live feed `--live` follows. |
+| `--canvas-url URL` | none | Keep the image by downloading this snapshot of the whole canvas ([below](#repairing-from-a-snapshot)). Not together with `--live`. Without either, the script paints once and stops. |
+| `--interval SECONDS` | 5 | `--canvas-url` only: time between two downloads of the snapshot. |
 | `--tolerance LEVELS` | 0 | Largest difference per colour channel (0 to 255) still counted as correct. Raise it for a lossy snapshot such as a JPEG. |
 | `--fping PATH` | `fping` | The fping executable. |
 
@@ -166,19 +176,34 @@ Size, scale, transparency and the pixel addresses work as in
 `send_image.py` ([above](#sending-an-image)): fully transparent pixels are
 not painted, and are not repaired either.
 
-### The canvas snapshot
+### Following the live feed
 
-The repair loop compares the image with a snapshot of the whole canvas,
-which it downloads from `--canvas-url` before each pass. The snapshot must
-be an image of exactly 1920 x 1080 pixels; any format Pillow reads will do.
+With `--live`, the script reads the server's live feed `/api/events`, the
+same stream the website shows:
 
-The Pixelpings server publishes no such image. Its viewers get the canvas
-as the first event of the live feed `/api/events` (a PNG in a `snapshot`
-event), followed by the changes. `--canvas-url` therefore needs a URL from
-another source that serves the current canvas as an image file. A failed
-download is reported, and the pass is skipped; the next one tries again.
+1. The feed starts with a snapshot of the whole canvas. The script compares
+   the image with it and paints only the pixels that are wrong: an image
+   that is still largely in place costs few pings to restore.
+2. After that, the feed sends every change on the canvas, in batches every
+   100 ms. The script keeps its own copy of the canvas up to date, and
+   notes each pixel of the image that someone paints over.
+3. Every 0.2 s it repaints the pixels it noted. A repaint usually shows up
+   in the feed within a second; a pixel that is still wrong 2 s after it
+   was sent goes out again, through the next source when there are
+   several.
+4. When the connection drops, it reconnects, and starts again from the new
+   snapshot.
 
-### How the repair loop works
+In a live test, a 50-pixel image was painted over twice, 5 and 10 pixels
+at a time; each time, every pixel was back within about a second.
+
+### Repairing from a snapshot
+
+With `--canvas-url`, the script compares the image with a snapshot of the
+whole canvas, which it downloads before each pass. The Pixelpings server
+publishes one at `https://pixelpings.ffmuc.net/api/canvas.png`, a PNG of
+about 2 MB. Any URL serving an image of exactly 1920 x 1080 pixels will
+do, in any format Pillow reads.
 
 1. The script paints the whole image once, in batches of up to 500 pixels,
    each sent by one `fping` run at 100 pings per second.
@@ -189,8 +214,11 @@ download is reported, and the pass is skipped; the next one tries again.
 4. It sends those pixels again, in batches as in step 1, and goes back to
    step 2.
 
-A pass that finds nothing to repair sends nothing. So while the image is
-intact, the script costs only the snapshot downloads.
+A pass that finds nothing to repair sends nothing, so while the image is
+intact the script costs only the downloads: about 2 MB every 5 seconds
+with the defaults. A failed download is reported, and the pass is
+skipped; the next one tries again. Damage stays visible until the next
+pass, up to `--interval` seconds; `--live` repairs it at once.
 
 ### Sending from several /64s
 
@@ -232,10 +260,15 @@ shows how to give one host several /64s with VLANs and source routing.
 | `Progress: [####------] ...` | Pixels submitted so far; not replies received. |
 | `Submitted N pixel pings to Pixelpings.` | The first painting is done. |
 | `fping marked one or more targets unreachable in N batch(es) ...` | Some replies took longer than fping's 100 ms timeout. Usually harmless: the pings were sent. |
-| `Watching URL every N s; press Ctrl-C to stop.` | The repair loop has started. |
-| `[12:00:05] N wrong pixel(s); re-sending.` | A pass found pixels to repair. |
+| `Following the live feed of URL; press Ctrl-C to stop.` | `--live` has started. |
+| `Live feed connected: N of M pixel(s) to paint.` | `--live`: the snapshot shows N of the image's M pixels wrong; those are painted now. |
+| `[12:00:20] Repaired N pixel(s) in the last 10 s; the image is intact.` | `--live`: a summary, at most every 10 s, while there is something to repair. |
+| `Warning: N pixel(s) were painted over 5 or more times within a minute ...` | `--live`: another repair loop probably keeps this area (see below). Printed at most every 10 minutes. |
+| `Warning: live feed: ...` | The live feed dropped; the script reconnects. |
+| `Watching URL every N s; press Ctrl-C to stop.` | `--canvas-url`: the repair loop has started. |
+| `[12:00:05] N wrong pixel(s); re-sending.` | `--canvas-url`: a pass found pixels to repair. |
 | `[12:00:10] Canvas matches the image; watching.` | Printed once each time the image is intact again; then the script is silent. |
-| `Warning: could not read canvas: ...` | The snapshot download failed; the pass is skipped. |
+| `Warning: could not read canvas: ...` | `--canvas-url`: the download failed; the pass is skipped. |
 | `Stopped watching.` | Stopped with Ctrl-C. |
 
 ### Troubleshooting
@@ -247,11 +280,14 @@ shows how to give one host several /64s with VLANs and source routing.
 | `interface NAME has no usable global IPv6 address` | The interface has no address in its /64, or is not there. | Check the interface; on a new VLAN, check that router advertisements arrive. |
 | `canvas snapshot is WxH, expected 1920x1080` | The URL serves a part of the canvas, or a scaled copy. | Use a URL that serves the whole canvas at full size. |
 | Pings are submitted, but no pixel changes | The server ignores the /64 for a while, though it still answers the pings. | Add another /64 with `--source`, and let the blocked one rest for some hours. |
-| The same pixels are repaired in every pass | Someone else keeps that area, or the snapshot is lossy. | Raise `--tolerance` for a JPEG snapshot; otherwise move the image to a quieter place. |
+| The same pixels are repaired in every pass, or the repair-war warning | Someone else keeps that area, or the snapshot is lossy. | Raise `--tolerance` for a JPEG snapshot; otherwise move the image to a quieter place. |
 
 Repair loops work against each other: two scripts that keep different
 images in the same place repaint each other's pixels forever, and both use
-up their rate limit. [Experiment 3](#experiment-3-canvas-activity-heatmap)
+up their rate limit. In a test, an image placed on top of someone else's
+logo was painted back in waves every 2 seconds, each time the other loop
+came round. Check the place first, for instance by watching it on the
+website for a minute. [Experiment 3](#experiment-3-canvas-activity-heatmap)
 shows where the canvas is quiet.
 
 ## Experiment 1: measuring the server

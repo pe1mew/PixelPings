@@ -4,8 +4,10 @@
 ##
 ## @details The script resizes an input image to fit the 1920x1080 canvas,
 ## converts visible pixels to IPv6 ping addresses, and submits them using
-## `fping`. Transparent pixels are omitted. With `--canvas-url`, the script
-## then keeps reading the canvas and re-sends pixels that differ from the image.
+## `fping`. Transparent pixels are omitted. With `--live`, the script follows
+## the server's live feed and repaints a pixel as soon as it is painted over;
+## with `--canvas-url`, it reads a snapshot image again and again and re-sends
+## pixels that differ from the image.
 ##
 ## @par Processing flow
 ## 1. `main()` parses the image path, required top-left coordinates, optional
@@ -47,6 +49,16 @@
 ##    starts with the next source, so a pixel whose ping a blocked /64 lost
 ##    goes out through another source in a later pass.
 ##
+## 8. With `--live` instead, `live_loop()` reads the live feed
+##    (`read_events()`), keeps a copy of the canvas from its snapshot and
+##    `px` batches, and tracks in a `LiveKeeper` which of the image's pixels
+##    are wrong. It skips the first full painting: it sends only the pixels
+##    the snapshot shows wrong, then every pixel as soon as the feed shows it
+##    painted over. A pixel still wrong `RESEND_AFTER` seconds after it was
+##    sent goes out again, through the next source. It prints a summary at
+##    most every `REPORT_S` seconds, and warns when pixels are painted over
+##    again and again, the sign of another repair loop in the same place.
+##
 ## @par Pixel address encoding
 ## Addresses use the fixed `PREFIX`, followed by the decimal canvas `x` and
 ## `y` coordinates, then the red and green channels as two hexadecimal bytes,
@@ -55,12 +67,16 @@
 """Paint an image on the Pixelpings IPv6 canvas and keep it there."""
 
 import argparse
+import base64
+import http.client
 import ipaddress
 import math
+import queue
 import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Iterable, Iterator, Sequence
@@ -77,6 +93,15 @@ BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
 PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
 FETCH_TIMEOUT_S = 15  ##< Canvas snapshot download timeout, in seconds.
+DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Server for `--live`.
+READ_TIMEOUT_S = 30  ##< Seconds without live-feed data before reconnecting.
+RECONNECT_DELAY_S = 2  ##< Seconds to wait before reconnecting to the feed.
+RESEND_AFTER = 2.0  ##< Seconds before a repainted pixel still wrong is sent again.
+GATHER_S = 0.2  ##< Seconds to collect live-feed changes before repairing.
+REPORT_S = 10.0  ##< Seconds between progress lines of `--live`.
+WAR_WINDOW_S = 60.0  ##< Window in which repeated repairs of a pixel are counted.
+WAR_REPAIRS = 5  ##< Repairs of one pixel within the window that suggest a repair war.
+WAR_WARN_S = 600.0  ##< Seconds between two repair-war warnings.
 ## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
 ## source: temporary, DAD failed, deprecated, tentative.
 UNUSABLE_ADDRESS_FLAGS = 0x01 | 0x08 | 0x20 | 0x40
@@ -337,6 +362,255 @@ def wrong_pixel_addresses(
     ]
 
 
+def decode_snapshot(png: bytes) -> bytes | None:
+    """Decode a live-feed canvas snapshot to RGB bytes.
+
+    @param png Image of the whole canvas.
+    @return WIDTH * HEIGHT * 3 bytes, or None if the image is unusable.
+    """
+    try:
+        with Image.open(BytesIO(png)) as snapshot:
+            if snapshot.size != (WIDTH, HEIGHT):
+                return None
+            return snapshot.convert("RGB").tobytes()
+    except (OSError, ValueError):
+        return None
+
+
+def read_events(server: str, events: queue.Queue, stop: threading.Event) -> None:
+    """Read the live feed and queue snapshots and `px` batches.
+
+    Runs until `stop` is set. Queues `(kind, value)`: `"snapshot"` with RGB
+    bytes, `"px"` with the batch data (3 bytes of pixel index and 3 of
+    colour per pixel), or `"error"` with a message; after an error it
+    reconnects.
+
+    @param server Server base URL.
+    @param events Queue that receives the results.
+    @param stop Set to end the thread.
+    """
+    url = server.rstrip("/") + "/api/events"
+    while not stop.is_set():
+        try:
+            request = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+            with urllib.request.urlopen(request, timeout=READ_TIMEOUT_S) as stream:
+                event, data = "", []
+                for raw in stream:
+                    if stop.is_set():
+                        return
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data.append(line[5:].strip())
+                    elif not line:
+                        if event == "reset":
+                            break
+                        if event in ("px", "snapshot") and data:
+                            payload = base64.b64decode("".join(data))
+                            if event == "px":
+                                events.put(("px", payload))
+                            else:
+                                rgb = decode_snapshot(payload)
+                                if rgb is None:
+                                    events.put(("error", "unusable snapshot"))
+                                else:
+                                    events.put(("snapshot", rgb))
+                        event, data = "", []
+            if not stop.is_set():
+                events.put(("error", "stream ended; reconnecting"))
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            events.put(("error", f"connection lost: {exc!r}; reconnecting"))
+        except Exception as exc:  # pylint: disable=broad-except
+            # The reader must never die: without it the repairs stop.
+            events.put(("error", f"unexpected error: {exc!r}; reconnecting"))
+        stop.wait(RECONNECT_DELAY_S)
+
+
+class LiveKeeper:
+    """Track which pixels of an image the live canvas shows wrong."""
+
+    def __init__(self, image: Image.Image, x: int, y: int, tolerance: int = 0) -> None:
+        """Prepare the image's visible pixels.
+
+        @param image Resized RGBA image that should be on the canvas.
+        @param x Horizontal canvas offset of the image.
+        @param y Vertical canvas offset of the image.
+        @param tolerance Largest per-channel difference still treated as correct.
+        """
+        rgba = image.convert("RGBA")
+        pixels = rgba.load()
+        assert pixels is not None
+        ## Canvas pixel index -> colour, for every visible pixel of the image.
+        self.target: dict[int, tuple[int, int, int]] = {}
+        for local_y in range(rgba.height):
+            for local_x in range(rgba.width):
+                red, green, blue, alpha = pixels[local_x, local_y]
+                if alpha:
+                    self.target[(y + local_y) * WIDTH + x + local_x] = (red, green, blue)
+        self.tolerance = tolerance  ##< Accepted difference per channel.
+        self.mirror: bytearray | None = None  ##< Copy of the canvas, once known.
+        self.wrong: set[int] = set()  ##< Image pixels the canvas shows wrong.
+        self.sent: dict[int, float] = {}  ##< Pixel index -> time it was last sent.
+
+    def _check(self, position: int) -> None:
+        """Update `wrong` for one image pixel from the mirror."""
+        mirror = self.mirror
+        index = 3 * position
+        if any(abs(mirror[index + channel] - value) > self.tolerance
+               for channel, value in enumerate(self.target[position])):
+            self.wrong.add(position)
+        else:
+            self.wrong.discard(position)
+            self.sent.pop(position, None)
+
+    def load(self, rgb: bytes) -> None:
+        """Take a full snapshot of the canvas."""
+        self.mirror = bytearray(rgb)
+        self.wrong.clear()
+        for position in self.target:
+            self._check(position)
+
+    def apply(self, data: bytes) -> None:
+        """Apply a live-feed `px` batch to the mirror."""
+        mirror, target = self.mirror, self.target
+        if mirror is None:
+            return
+        for offset in range(0, len(data) - 5, 6):
+            position = int.from_bytes(data[offset:offset + 3], "big")
+            if 3 * position + 3 > len(mirror):
+                continue
+            mirror[3 * position:3 * position + 3] = data[offset + 3:offset + 6]
+            if position in target:
+                self._check(position)
+
+    def due(self, now: float) -> list[int]:
+        """Return the wrong pixels to send now, and note them as sent.
+
+        A pixel sent less than RESEND_AFTER seconds ago is left alone: its
+        repaint may not have shown up in the feed yet.
+        """
+        positions = sorted(
+            position for position in self.wrong
+            if now - self.sent.get(position, -RESEND_AFTER) >= RESEND_AFTER
+        )
+        for position in positions:
+            self.sent[position] = now
+        return positions
+
+    def addresses(self, positions: Iterable[int]) -> list[str]:
+        """Return the ping addresses that paint these pixels correctly."""
+        return [
+            pixel_address(position % WIDTH, position // WIDTH, self.target[position])
+            for position in positions
+        ]
+
+
+def live_loop(
+    image: Image.Image,
+    x: int,
+    y: int,
+    fping: str,
+    server: str,
+    tolerance: int,
+    fuzz: bool,
+    sources: Sequence[str | None] = (None,),
+    events: queue.Queue | None = None,
+    stop: threading.Event | None = None,
+) -> None:
+    """Keep the image on the canvas by following the live feed.
+
+    Runs until interrupted, or until `stop` is set.
+
+    @param image Resized RGBA image that should be on the canvas.
+    @param x Horizontal canvas offset of the image.
+    @param y Vertical canvas offset of the image.
+    @param fping Path to the fping executable.
+    @param server Server base URL.
+    @param tolerance Largest per-channel difference still treated as correct.
+    @param fuzz Send each round's repairs in random order.
+    @param sources Source addresses to spread the pings over; None lets the
+           system choose.
+    @param events Queue of live-feed events; if None, a reader thread for
+           `server` fills a new one.
+    @param stop Set to end the loop; also ends the reader thread.
+    @throws OSError If the fping process cannot be started.
+    @throws RuntimeError If fping exits with an unexpected status.
+    """
+    stop = stop or threading.Event()
+    if events is None:
+        events = queue.Queue()
+        threading.Thread(target=read_events, args=(server, events, stop),
+                         daemon=True).start()
+    keeper = LiveKeeper(image, x, y, tolerance)
+    rounds = 0
+    was_clean = False
+    repaired = 0  # pixels sent since the last progress line
+    last_report = time.monotonic()
+    war_start, war_counts = last_report, {}
+    last_warning = -WAR_WARN_S
+    try:
+        while not stop.is_set():
+            try:
+                kind, value = events.get(timeout=GATHER_S)
+            except queue.Empty:
+                kind, value = "", None
+            while kind:
+                if kind == "snapshot":
+                    first = keeper.mirror is None
+                    keeper.load(value)
+                    if first:
+                        print(f"Live feed connected: {len(keeper.wrong)} of "
+                              f"{len(keeper.target)} pixel(s) to paint.")
+                elif kind == "px":
+                    keeper.apply(value)
+                elif kind == "error":
+                    print(f"Warning: live feed: {value}", file=sys.stderr)
+                try:
+                    kind, value = events.get_nowait()
+                except queue.Empty:
+                    kind = ""
+            if keeper.mirror is None:
+                continue
+            now = time.monotonic()
+            positions = keeper.due(now)
+            if positions:
+                if fuzz:
+                    random.shuffle(positions)
+                rounds += 1
+                first_round = rounds == 1
+                if now - war_start >= WAR_WINDOW_S:
+                    war_start, war_counts = now, {}
+                for position in positions if not first_round else ():
+                    war_counts[position] = war_counts.get(position, 0) + 1
+                fighting = sum(count >= WAR_REPAIRS for count in war_counts.values())
+                if fighting and now - last_warning >= WAR_WARN_S:
+                    last_warning = now
+                    print(f"Warning: {fighting} pixel(s) were painted over "
+                          f"{WAR_REPAIRS} or more times within a minute. Another "
+                          "repair loop probably keeps this area; two loops repaint "
+                          "each other forever. Consider moving the image.",
+                          file=sys.stderr)
+                send_addresses(keeper.addresses(positions), fping,
+                               total_pixels=len(positions) if first_round else None,
+                               sources=sources, first=rounds)
+                repaired += 0 if first_round else len(positions)
+                was_clean = False
+            now = time.monotonic()
+            stamp = time.strftime("%H:%M:%S")
+            if repaired and now - last_report >= REPORT_S:
+                state = ("the image is intact" if not keeper.wrong
+                         else f"{len(keeper.wrong)} pixel(s) wrong now")
+                print(f"[{stamp}] Repaired {repaired} pixel(s) in the last "
+                      f"{now - last_report:.0f} s; {state}.")
+                repaired, last_report = 0, now
+            elif not keeper.wrong and not was_clean and not repaired:
+                print(f"[{stamp}] Canvas matches the image; watching.")
+                was_clean, last_report = True, now
+    finally:
+        stop.set()
+
+
 def repair_loop(
     image: Image.Image,
     x: int,
@@ -566,6 +840,18 @@ def main(argv: list[str] | None = None) -> int:
         "(default: chosen by the system)",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        help="keep the image by following the server's live feed: repaint "
+        "pixels as soon as they are painted over (no snapshot URL needed)",
+    )
+    parser.add_argument(
+        "--server",
+        default=DEFAULT_SERVER,
+        metavar="URL",
+        help=f"server for --live (default: {DEFAULT_SERVER})",
+    )
+    parser.add_argument(
         "--canvas-url",
         metavar="URL",
         help="URL of a full-canvas snapshot image; when given, keep reading "
@@ -591,6 +877,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("interval must be a finite number greater than zero")
     if not 0 <= args.tolerance <= 255:
         parser.error("tolerance must be between 0 and 255")
+    if args.live and args.canvas_url:
+        parser.error("use either --live or --canvas-url")
 
     fping = shutil.which(args.fping)
     if fping is None:
@@ -638,6 +926,19 @@ def main(argv: list[str] | None = None) -> int:
             image = resize_image(source, *size)
     except OSError as exc:
         parser.error(f"cannot open image {args.image}: {exc}")
+
+    if args.live:
+        print(f"Following the live feed of {args.server}; press Ctrl-C to stop.")
+        try:
+            live_loop(image, args.x, args.y, fping, args.server, args.tolerance,
+                      args.fuzz, sources)
+        except KeyboardInterrupt:
+            print("\nStopped watching.", file=sys.stderr)
+        except OSError as exc:
+            parser.error(f"could not run fping: {exc}")
+        except RuntimeError as exc:
+            parser.error(str(exc))
+        return 0
 
     try:
         addresses = pixel_addresses(image, args.x, args.y, args.fuzz)
