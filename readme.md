@@ -380,7 +380,10 @@ repainted at the next tick, as soon as the live feed shows the change; in
 simulation this lets transfers win against repair loops that check every few
 seconds. Received files are
 written as `<name>.part` and renamed only when their SHA-256 hash matches
-the one the sender signed. Existing files are not replaced unless `listen`
+the one the sender signed. A transfer that stops part-way resumes: the
+receiver keeps the `.part` file with a chunk map (`<name>.part.map`), and
+when the same file (same name, size and hash) is offered again, the sender
+sends only the missing chunks. Existing files are not replaced unless `listen`
 gets `--overwrite`.
 
 Parts of the canvas may be guarded by repair loops that paint back every

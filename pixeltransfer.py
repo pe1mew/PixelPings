@@ -150,6 +150,10 @@ ANSWER_TEXT = {0: "accepted", 1: "refused", 2: "file exists", 3: "too large"}
 HELLO_FORMAT = ">BBBB4HQ16s32s"  ##< HELLO body layout.
 REPLY_FORMAT = ">BBBB4H16s32s32s"  ##< HELLO-REPLY body layout, signature excluded.
 OFFER_FORMAT = ">BQ32sB"  ##< FILE-OFFER fields before the name.
+ANSWER_FORMAT = ">BBI"  ##< FILE-ANSWER: transfer ID, status, first missing chunk.
+RESUME_BITS = 128  ##< Chunks after the first missing one that FILE-ANSWER describes.
+MAP_MAGIC = b"pixelTransfer map 1\n"  ##< First bytes of a `.part.map` file.
+MAP_SAVE_INTERVAL = 2.0  ##< Seconds between saves of the chunk map.
 
 Region = tuple[int, int, int, int]  ##< x0, y0, width, height.
 Pixel = tuple[int, bytes]  ##< Canvas pixel index and 3-byte RGB colour.
@@ -219,6 +223,20 @@ def candidate_regions() -> list[Region]:
     return ([(0, 0, WIDTH, HEIGHT)]
             + [(0, row * band, WIDTH, band) for row in range(GRID_ROWS)]
             + [(column * strip, 0, strip, HEIGHT) for column in range(GRID_COLUMNS)])
+
+
+def chunk_bytes(size: int, chunks: Iterable[int]) -> int:
+    """Return the number of file bytes in the given chunks of a file."""
+    return sum(max(0, min(CHUNK_BYTES, size - chunk * CHUNK_BYTES)) for chunk in chunks)
+
+
+def rate_text(size: int, earlier: int, seconds: float) -> str:
+    """Describe a finished transfer: bytes, time, and the rate of this connection."""
+    now = size - earlier
+    text = f"{size} bytes in {seconds:.0f} s"
+    if earlier:
+        text += f", {now} of them in this connection"
+    return text + f" ({now / seconds:.0f} bytes/s)"
 
 
 def region_text(region: Region) -> str:
@@ -1052,11 +1070,20 @@ class Peer:
         if self.stats["failed"]:
             self.exit_code = 1
 
+    def interrupt(self) -> None:
+        """Stop at once, keeping a partial download so that it can be resumed."""
+        if not self.finished:
+            self._abort_transfers()
+            self.state = "interrupted"
+            self.finished = True
+
     def _abort_transfers(self) -> None:
         """Close open transfer files, keeping partial downloads."""
         if self.rx is not None and self.rx["state"] == "receiving":
+            self._save_map(0.0, force=True)
             self.rx["file"].close()
-            self.log(f"Incomplete file kept as {self.rx['part']}.")
+            self.log(f"Incomplete file kept as {self.rx['part']}; "
+                     f"{self.rx['count']} of {self.rx['chunks']} chunks, to be resumed.")
             self.stats["failed"] += 1
             self.rx = None
         if self.tx is not None:
@@ -1393,7 +1420,7 @@ class Peer:
             chunks = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
             self.tx = {"id": self.transfer_id, "path": path, "file": handle, "size": size,
                        "chunks": chunks, "next": 0, "acked": 0, "state": "offered",
-                       "start": now}
+                       "start": now, "skip": set()}
             self.control.append(Message(FILE_OFFER, fields + signature))
             self.log(f"Offering {path.name} ({size} bytes, {chunks} chunks).")
             return
@@ -1404,7 +1431,11 @@ class Peer:
     def _next_data(self) -> Message | None:
         """Return the next DATA message of the outgoing transfer, if any."""
         tx = self.tx
-        if tx is None or tx["state"] != "sending" or tx["next"] >= tx["chunks"]:
+        if tx is None or tx["state"] != "sending":
+            return None
+        while tx["next"] in tx["skip"]:
+            tx["next"] += 1
+        if tx["next"] >= tx["chunks"]:
             return None
         chunk = tx["next"]
         tx["next"] += 1
@@ -1421,14 +1452,29 @@ class Peer:
 
     def _on_answer(self, body: bytes, now: float) -> None:
         """The peer accepted or refused an offer."""
-        transfer_id, status, _ = struct.unpack(">BBI", body[:6])
+        head = struct.calcsize(ANSWER_FORMAT)
+        transfer_id, status, first = struct.unpack(ANSWER_FORMAT, body[:head])
         tx = self.tx
         if tx is None or transfer_id != tx["id"] or tx["state"] != "offered":
             return
         if status == 0:
-            tx["state"] = "sending" if tx["chunks"] else "waiting"
+            first = min(first, tx["chunks"])
+            bitmap = body[head:head + RESUME_BITS // 8]
+            skip = set(range(first))
+            for bit in range(8 * len(bitmap)):
+                if bitmap[bit // 8] & (0x80 >> (bit % 8)) and first + bit < tx["chunks"]:
+                    skip.add(first + bit)
+            tx["skip"] = skip
+            tx["earlier"] = chunk_bytes(tx["size"], skip)
+            tx["next"] = first
+            tx["acked"] = len(skip)
+            tx["state"] = "sending" if tx["acked"] < tx["chunks"] else "waiting"
             tx["start"] = now
-            self.log(f"Sending {tx['path'].name}.")
+            if skip:
+                self.log(f"Resuming {tx['path'].name}: the peer has {len(skip)} of "
+                         f"{tx['chunks']} chunks.")
+            else:
+                self.log(f"Sending {tx['path'].name}.")
         else:
             self.log(f"Peer refused {tx['path'].name}: "
                      f"{ANSWER_TEXT.get(status, f'status {status}')}.")
@@ -1448,8 +1494,8 @@ class Peer:
         seconds = max(now - tx["start"], 1e-9)
         if status == 0:
             self.stats["sent_ok"] += 1
-            self.log(f"Sent {tx['path'].name}: {tx['size']} bytes in {seconds:.0f} s "
-                     f"({tx['size'] / seconds:.0f} bytes/s).")
+            self.log(f"Sent {tx['path'].name}: "
+                     f"{rate_text(tx['size'], tx.get('earlier', 0), seconds)}.")
         else:
             self.stats["failed"] += 1
             self.log(f"Peer reports a wrong hash for {tx['path'].name}.")
@@ -1483,9 +1529,72 @@ class Peer:
 
     # ----- receiving files -------------------------------------------------
 
-    def _answer(self, transfer_id: int, status: int) -> None:
-        """Queue a FILE-ANSWER."""
-        self.control.append(Message(FILE_ANSWER, struct.pack(">BBI", transfer_id, status, 0)))
+    def _answer(self, transfer_id: int, status: int, have: bytearray | None = None) -> None:
+        """Queue a FILE-ANSWER, with the chunks already held when resuming.
+
+        @param transfer_id Transfer ID of the offer.
+        @param status 0 to accept, or a refusal code.
+        @param have One byte per chunk, non-zero for chunks already held.
+        """
+        first, bitmap = 0, b""
+        if have and any(have):
+            first = have.find(0) if 0 in have else len(have)
+            bits = bytearray(RESUME_BITS // 8)
+            for bit in range(RESUME_BITS):
+                if first + bit < len(have) and have[first + bit]:
+                    bits[bit // 8] |= 0x80 >> (bit % 8)
+            bitmap = bytes(bits)
+        self.control.append(Message(
+            FILE_ANSWER, struct.pack(ANSWER_FORMAT, transfer_id, status, first) + bitmap))
+
+    @staticmethod
+    def _map_path(part: Path) -> Path:
+        """Return the chunk map file of a `.part` file."""
+        return part.with_name(part.name + ".map")
+
+    def _save_map(self, now: float, force: bool = False) -> None:
+        """Write the incoming transfer's chunk map, at most every 2 s."""
+        rx = self.rx
+        if rx is None or (not force and now - rx["saved"] < MAP_SAVE_INTERVAL):
+            return
+        rx["saved"] = now
+        try:
+            rx["file"].flush()
+            os.fsync(rx["file"].fileno())
+            bits = bytearray((rx["chunks"] + 7) // 8)
+            for chunk, held in enumerate(rx["have"]):
+                if held:
+                    bits[chunk // 8] |= 0x80 >> (chunk % 8)
+            path = self._map_path(rx["part"])
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_bytes(MAP_MAGIC + struct.pack(">Q32s", rx["size"], rx["digest"])
+                                  + bytes(bits))
+            os.replace(temporary, path)
+        except (OSError, ValueError) as exc:
+            self.log(f"Cannot save the chunk map of {rx['part']}: {exc}")
+
+    def _load_map(self, part: Path, size: int, digest: bytes, chunks: int) -> bytearray | None:
+        """Return the chunks held in a `.part` file of the same file, if any."""
+        try:
+            data = self._map_path(part).read_bytes()
+            if not part.is_file():
+                return None
+        except OSError:
+            return None
+        head = len(MAP_MAGIC) + 40
+        if not data.startswith(MAP_MAGIC) or len(data) != head + (chunks + 7) // 8:
+            return None
+        if struct.unpack(">Q32s", data[len(MAP_MAGIC):head]) != (size, digest):
+            return None
+        bits = data[head:]
+        return bytearray(1 if bits[k // 8] & (0x80 >> (k % 8)) else 0 for k in range(chunks))
+
+    def _remove_map(self, part: Path) -> None:
+        """Delete the chunk map of a `.part` file."""
+        try:
+            self._map_path(part).unlink()
+        except OSError:
+            pass
 
     def _on_offer(self, body: bytes, now: float) -> None:
         """Check a file offer and accept or refuse it."""
@@ -1509,20 +1618,30 @@ class Peer:
             self.log(f"Refused {name}: the file exists.")
             self._answer(transfer_id, 2)
             return
+        chunks = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        have = self._load_map(part, size, digest, chunks)
         try:
-            handle = part.open("wb")
+            handle = part.open("r+b") if have is not None else part.open("wb")
         except OSError as exc:
             self.log(f"Cannot write {part}: {exc}")
             self._answer(transfer_id, 1)
             return
-        chunks = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        if have is None:
+            have = bytearray(chunks)
+            self._remove_map(part)
+        count = sum(have)
         self.rx = {"id": transfer_id, "size": size, "digest": digest, "name": name,
                    "target": target, "part": part, "file": handle, "chunks": chunks,
-                   "have": bytearray(chunks), "count": 0, "state": "receiving",
-                   "start": now}
-        self._answer(transfer_id, 0)
-        self.log(f"Receiving {name} ({size} bytes).")
-        if chunks == 0:
+                   "have": have, "count": count, "state": "receiving",
+                   "start": now, "saved": now,
+                   "earlier": chunk_bytes(size, (k for k, held in enumerate(have) if held))}
+        self._answer(transfer_id, 0, have)
+        if count:
+            self.log(f"Resuming {name} ({size} bytes): {count} of {chunks} chunks "
+                     "already received.")
+        else:
+            self.log(f"Receiving {name} ({size} bytes).")
+        if count == chunks:
             self._finish_rx(now)
 
     def _on_data(self, body: bytes, now: float) -> None:
@@ -1542,12 +1661,15 @@ class Peer:
         rx["count"] += 1
         if rx["count"] == rx["chunks"]:
             self._finish_rx(now)
+        else:
+            self._save_map(now)
 
     def _finish_rx(self, now: float) -> None:
         """Check the hash of a complete file and report the result."""
         rx = self.rx
         rx["file"].close()
         rx["state"] = "done"
+        self._remove_map(rx["part"])
         digest = hashlib.sha256()
         with rx["part"].open("rb") as handle:
             for block in iter(lambda: handle.read(1 << 16), b""):
@@ -1557,8 +1679,8 @@ class Peer:
         if ok:
             os.replace(rx["part"], rx["target"])
             self.stats["received_ok"] += 1
-            self.log(f"Received {rx['target']}: {rx['size']} bytes in {seconds:.0f} s "
-                     f"({rx['size'] / seconds:.0f} bytes/s).")
+            self.log(f"Received {rx['target']}: "
+                     f"{rate_text(rx['size'], rx['earlier'], seconds)}.")
         else:
             self.stats["failed"] += 1
             self.log(f"Wrong hash for {rx['name']}; kept as {rx['part']}.")
@@ -1907,6 +2029,7 @@ def run_peer(peer: Peer, server: str, pinger: Pinger) -> int:
     except KeyboardInterrupt:
         show_status("")
         peer.log("Interrupted.")
+        peer.interrupt()
         for line in peer.summary().splitlines():
             peer.log(line)
         return 130

@@ -634,8 +634,23 @@ One file at a time. Transfer IDs count from 1 within a connection.
 That is 170 bytes in phase 1 and 106 in phase 2, which fits in one frame.
 
 **FILE-ANSWER** (receiver): transfer ID (1), status (1: 0 = accept, 1 =
-refused by the user, 2 = file exists, 3 = too large), and first chunk
-(uint32; 0 for now, see resuming in section 21).
+refused by the user, 2 = file exists, 3 = too large), and the first missing
+chunk F (uint32). When resuming, a 16-byte bitmap follows: bit i (`0x80 >>
+(i % 8)` of byte `i // 8`) is set if the receiver already has chunk F + i.
+Without a bitmap, F is 0 and the whole file is sent.
+
+**Resuming.** The receiver keeps an incomplete download as `<name>.part`,
+with `<name>.part.map` next to it: the file size, its SHA-256 and one bit
+per chunk received. It writes the map at most every 2 s, after the data is
+on disk, and when the transfer stops early. When a later connection offers
+a file with the same name, size and hash, the receiver keeps the `.part`
+file and answers with the first missing chunk and the bitmap. The sender
+skips every chunk before F and every chunk whose bit is set, and sends all
+others, including any the bitmap cannot describe; duplicates are ignored.
+If the offer does not match the map, the receiver starts again from an
+empty `.part` file. Transfers often stop part-way because the server stops
+painting a /64's pixels for a while (section 9.4), so resuming saves
+sending everything again.
 
 **DATA** (sender): transfer ID (1), chunk index (uint32), then file bytes.
 Chunk k covers file bytes `k*C` to `k*C + C - 1`, with C = 175 in phase 1
@@ -673,6 +688,7 @@ control characters and a leading dot. If the name is empty, it uses
 | Position reuse exclusion U | 16,384 positions (256 frames) |
 | Minimum region | 131,072 px |
 | Blocked /64 | none of at least 300 watched pixels appeared in 20 s, feed alive |
+| Chunk map save | at most every 2 s |
 | Guard test | 12 test pixels per cell of an 8 x 4 grid, watched 2 s more; 5-point margin |
 | Echo check | 500 ms after sending, at most 2 repairs |
 | Held frame check | every 2 s |
@@ -707,8 +723,6 @@ all, which is why the initiator tests the canvas first (section 11.4).
 
 ## 21. Extensions (not in version 1)
 
-- **Resuming:** the receiver keeps a `.part` file and its chunk bitmap, and
-  FILE-ANSWER returns the first missing chunk.
 - **Forward error correction:** a Reed-Solomon code over the frame's bytes
   could repair a few damaged pixels without a retransmission. It is only
   worth adding if measurements show that many frames are damaged by just one

@@ -3,6 +3,7 @@
 import os
 import queue
 import random
+import struct
 import tempfile
 import threading
 import unittest
@@ -131,14 +132,22 @@ class TransferSetup:
             (self.source / name).write_bytes(data)
         for name, data in (existing or {}).items():
             (self.target / name).write_bytes(data)
-        key_a, key_b = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
-        expected_a = Ed25519PrivateKey.generate() if wrong_key else key_a
-        self.clock = [0.0]
+        self.files = list(files)
+        self.key_a, self.key_b = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        self.expected_a = Ed25519PrivateKey.generate() if wrong_key else self.key_a
+        self.region, self.listen_region = region, listen_region
         self.logs: list[str] = []
+        self.new_peers()
+
+    def new_peers(self) -> None:
+        """Start a new connection: fresh peers with the same keys and folders."""
+        key_a, key_b, expected_a = self.key_a, self.key_b, self.expected_a
+        region, listen_region = self.region, self.listen_region
+        self.clock = [0.0]
         wall = lambda: EPOCH + self.clock[0]  # noqa: E731
         self.sender = pt.Peer(
             True, SEED, key_a, pt.public_raw(key_b.public_key()),
-            files=[self.source / name for name in files],
+            files=[self.source / name for name in self.files],
             region=region, log=lambda text: self.logs.append("A " + text), wall=wall,
             verbose=True,
         )
@@ -447,6 +456,56 @@ class SimulatedTransferTests(unittest.TestCase):
         self.assertEqual(setup.sender.exit_code, 1)
         self.assertTrue(any("none of the test pixels appeared" in line
                             for line in setup.logs), setup.logs)
+
+    def test_interrupted_transfer_resumes(self) -> None:
+        # The sender's /64 is blocked part-way; a second connection sends
+        # only the chunks the receiver is missing.
+        data = os.urandom(20000)
+        setup = TransferSetup({"resume.bin": data})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(10, overwrite=0.01, blocked={0: 40.0}), 600)
+        self.assertEqual(setup.receiver.exit_code, 1, setup.logs)
+        part = setup.target / "resume.bin.part"
+        self.assertTrue(part.is_file())
+        self.assertTrue((setup.target / "resume.bin.part.map").is_file())
+
+        setup.new_peers()
+        setup.run(FakeCanvas(11, overwrite=0.01), 600)
+        self.assertEqual(setup.sender.exit_code, 0, setup.logs)
+        self.assertEqual((setup.target / "resume.bin").read_bytes(), data)
+        self.assertFalse(part.exists())
+        self.assertFalse((setup.target / "resume.bin.part.map").exists())
+        resumed = [line for line in setup.logs if line.startswith("A Resuming")]
+        self.assertEqual(len(resumed), 1, setup.logs)
+        chunks = -(-len(data) // pt.CHUNK_BYTES)
+        held = int(resumed[0].split("has ")[1].split()[0])
+        self.assertGreater(held, 0)
+        self.assertLess(setup.sender.stats["frames"], chunks - held + 10, setup.logs)
+        self.assertTrue(any("of them in this connection" in line for line in setup.logs))
+
+    def test_changed_file_is_not_resumed(self) -> None:
+        setup = TransferSetup({"changed.bin": os.urandom(20000)})
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(10, overwrite=0.01, blocked={0: 40.0}), 600)
+        self.assertTrue((setup.target / "changed.bin.part.map").is_file())
+        data = os.urandom(20000)
+        (setup.source / "changed.bin").write_bytes(data)
+        setup.new_peers()
+        setup.run(FakeCanvas(11), 600)
+        self.assertEqual((setup.target / "changed.bin").read_bytes(), data)
+        self.assertFalse(any("Resuming" in line for line in setup.logs[-12:]), setup.logs)
+
+    def test_answer_describes_held_chunks(self) -> None:
+        setup = TransferSetup({})
+        self.addCleanup(setup.close)
+        peer = setup.receiver
+        peer._answer(7, 0, bytearray([1, 1, 0, 1, 0, 1]))
+        body = peer.control.pop().body
+        head = struct.calcsize(pt.ANSWER_FORMAT)
+        self.assertEqual(struct.unpack(pt.ANSWER_FORMAT, body[:head]), (7, 0, 2))
+        self.assertEqual(body[head:], bytes([0b01010000]) + bytes(15))
+        peer._answer(8, 0, bytearray(3))
+        self.assertEqual(len(peer.control.pop().body), head)
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)
