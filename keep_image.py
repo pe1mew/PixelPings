@@ -102,6 +102,7 @@ REPORT_S = 10.0  ##< Seconds between progress lines of `--live`.
 WAR_WINDOW_S = 60.0  ##< Window in which repeated repairs of a pixel are counted.
 WAR_REPAIRS = 5  ##< Repairs of one pixel within the window that suggest a repair war.
 WAR_WARN_S = 600.0  ##< Seconds between two repair-war warnings.
+
 ## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
 ## source: temporary, DAD failed, deprecated, tentative.
 UNUSABLE_ADDRESS_FLAGS = 0x01 | 0x08 | 0x20 | 0x40
@@ -448,13 +449,20 @@ class LiveKeeper:
                 red, green, blue, alpha = pixels[local_x, local_y]
                 if alpha:
                     self.target[(y + local_y) * WIDTH + x + local_x] = (red, green, blue)
-        self.tolerance = tolerance  ##< Accepted difference per channel.
-        self.mirror: bytearray | None = None  ##< Copy of the canvas, once known.
-        self.wrong: set[int] = set()  ##< Image pixels the canvas shows wrong.
-        self.sent: dict[int, float] = {}  ##< Pixel index -> time it was last sent.
+        ## Accepted difference per channel.
+        self.tolerance = tolerance
+        ## Copy of the canvas, once known.
+        self.mirror: bytearray | None = None
+        ## Image pixels the canvas shows wrong.
+        self.wrong: set[int] = set()
+        ## Pixel index -> time it was last sent.
+        self.sent: dict[int, float] = {}
 
     def _check(self, position: int) -> None:
-        """Update `wrong` for one image pixel from the mirror."""
+        """Update `wrong` for one image pixel from the mirror.
+
+        @param position Canvas pixel index of one of the image's pixels.
+        """
         mirror = self.mirror
         index = 3 * position
         if any(abs(mirror[index + channel] - value) > self.tolerance
@@ -465,14 +473,20 @@ class LiveKeeper:
             self.sent.pop(position, None)
 
     def load(self, rgb: bytes) -> None:
-        """Take a full snapshot of the canvas."""
+        """Take a full snapshot of the canvas.
+
+        @param rgb WIDTH * HEIGHT * 3 bytes of the canvas, row by row.
+        """
         self.mirror = bytearray(rgb)
         self.wrong.clear()
         for position in self.target:
             self._check(position)
 
     def apply(self, data: bytes) -> None:
-        """Apply a live-feed `px` batch to the mirror."""
+        """Apply a live-feed `px` batch to the mirror.
+
+        @param data Decoded event data: 3 bytes of pixel index and 3 of colour per pixel.
+        """
         mirror, target = self.mirror, self.target
         if mirror is None:
             return
@@ -489,6 +503,9 @@ class LiveKeeper:
 
         A pixel sent less than RESEND_AFTER seconds ago is left alone: its
         repaint may not have shown up in the feed yet.
+
+        @param now Monotonic time.
+        @return Canvas pixel indexes, in order.
         """
         positions = sorted(
             position for position in self.wrong
@@ -499,7 +516,11 @@ class LiveKeeper:
         return positions
 
     def addresses(self, positions: Iterable[int]) -> list[str]:
-        """Return the ping addresses that paint these pixels correctly."""
+        """Return the ping addresses that paint these pixels correctly.
+
+        @param positions Canvas pixel indexes of the image's pixels.
+        @return One IPv6 address per pixel.
+        """
         return [
             pixel_address(position % WIDTH, position // WIDTH, self.target[position])
             for position in positions
@@ -749,6 +770,12 @@ def send_addresses(
     sources = sources[shift:] + sources[:shift]
 
     def run(batch: list[str], source: str | None) -> subprocess.CompletedProcess:
+        """Run one fping process for a batch.
+
+        @param batch Addresses to ping.
+        @param source Source address, or None to let the system choose.
+        @return The finished fping process.
+        """
         return subprocess.run(
             command + ([f"--src={source}"] if source else []),
             input="\n".join(batch) + "\n",
@@ -758,6 +785,10 @@ def send_addresses(
         )
 
     def rounds() -> Iterator[list[list[str]]]:
+        """Group the batches into rounds of one batch per source.
+
+        @return Iterator over the rounds.
+        """
         group: list[list[str]] = []
         for batch in batches(addresses):
             group.append(batch)

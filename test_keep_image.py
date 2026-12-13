@@ -1,3 +1,13 @@
+## @file test_keep_image.py
+## @brief Unit tests for keep_image.py.
+##
+## @details The tests check the visible pixel count, the resolution of
+## `--source` values into IPv6 source addresses, the spreading of `fping`
+## batches over several sources, and the `--live` repair mode. `fping` is
+## never started: `subprocess.run` and `send_addresses()` are replaced with
+## mocks, so no network traffic is sent. The live-mode tests feed snapshot and
+## `px` events from a queue, built with `canvas_with()` and `px()`, into
+## `LiveKeeper` and `live_loop()`.
 """Tests for keep_image.py: visible pixels, source addresses, live repairs."""
 
 import io
@@ -12,6 +22,9 @@ from PIL import Image
 
 import keep_image
 
+## Sample /proc/net/if_inet6 contents with documentation-prefix addresses on
+## two interfaces: a link-local, a temporary, a deprecated and a stable
+## global address on vlan30, and a stable global address on vlan31.
 IF_INET6 = """\
 fe800000000000000000000000000001 06 40 20 80   vlan30
 20010db8000000300000000000000001 06 40 00 01   vlan30
@@ -22,15 +35,28 @@ fe800000000000000000000000000001 06 40 20 80   vlan30
 
 
 def completed(returncode: int = 0) -> subprocess.CompletedProcess:
+    """Return a finished process result, as a mocked `subprocess.run` gives it.
+
+    @param returncode Exit status of the process.
+    @return A CompletedProcess with that exit status and empty output.
+    """
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout="", stderr="")
 
 
 def source_of(command: list[str]) -> str | None:
+    """Return the source address of an fping command line.
+
+    @param command The fping command and its arguments.
+    @return The value of the `--src=` option, or None if there is none.
+    """
     return next((part[len("--src="):] for part in command if part.startswith("--src=")), None)
 
 
 class ImageTests(unittest.TestCase):
+    """Tests for the image functions of keep_image.py."""
+
     def test_visible_pixel_count_skips_only_fully_transparent_pixels(self) -> None:
+        """Only pixels with alpha 0 are left out of the visible pixel count."""
         from PIL import Image
 
         image = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
@@ -41,7 +67,10 @@ class ImageTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    """Tests for `--source` resolution and for sending batches over several sources."""
+
     def test_addresses_interfaces_and_commas(self) -> None:
+        """Addresses, interface names and comma lists give addresses without duplicates."""
         self.assertEqual(
             keep_image.resolve_sources(["vlan30,2001:DB8:0:99::1", "vlan31", "vlan30"],
                                        IF_INET6),
@@ -49,11 +78,13 @@ class SourceTests(unittest.TestCase):
         )
 
     def test_unknown_interface_is_refused(self) -> None:
+        """An interface name that is not in the table is refused with its name in the error."""
         with self.assertRaisesRegex(ValueError, "vlan99"):
             keep_image.resolve_sources(["vlan99"], IF_INET6)
 
     @patch("keep_image.subprocess.run")
     def test_without_sources_fping_chooses(self, run) -> None:
+        """Without sources, fping is started without `--src` and chooses the address itself."""
         run.return_value = completed()
         keep_image.send_addresses([f"a{i}" for i in range(600)], "fping")
         self.assertEqual(run.call_count, 2)
@@ -61,6 +92,7 @@ class SourceTests(unittest.TestCase):
 
     @patch("keep_image.subprocess.run")
     def test_batches_are_spread_over_the_sources(self, run) -> None:
+        """Batches go to the sources in turn, starting with the source given by `first`."""
         run.return_value = completed()
         sources = ["2001:db8:0:30::3", "2001:db8:0:31::3", "2001:db8:0:32::3"]
         progress = io.StringIO()
@@ -77,11 +109,18 @@ class SourceTests(unittest.TestCase):
 
     @patch("keep_image.subprocess.run")
     def test_sources_send_at_the_same_time(self, run) -> None:
+        """The fping processes of different sources run at the same time."""
         # Both fping runs of a round must be busy at once; sequential runs
         # would leave the barrier waiting until it times out.
         barrier = threading.Barrier(2, timeout=5)
 
         def fake(command, **kwargs):
+            """Wait at the barrier for the other fping run, then succeed.
+
+            @param command The fping command line.
+            @param kwargs The other arguments of `subprocess.run`.
+            @return A successful process result.
+            """
             barrier.wait()
             return completed()
 
@@ -93,6 +132,7 @@ class SourceTests(unittest.TestCase):
 
     @patch("keep_image.subprocess.run")
     def test_unreachable_and_errors_are_reported(self, run) -> None:
+        """Exit status 1 counts as an unreachable batch; a higher exit status raises an error."""
         run.side_effect = [completed(1), completed(0)]
         sent, unreachable = keep_image.send_addresses(
             [f"a{i}" for i in range(700)], "fping", sources=["2001:db8::1", "2001:db8::2"])
@@ -103,7 +143,11 @@ class SourceTests(unittest.TestCase):
 
 
 def canvas_with(pixels: dict[tuple[int, int], tuple[int, int, int]]) -> bytes:
-    """Return a black canvas with some pixels set."""
+    """Return a black canvas with some pixels set.
+
+    @param pixels Colour per (x, y) canvas coordinate.
+    @return The canvas as raw RGB bytes, row by row.
+    """
     rgb = bytearray(keep_image.WIDTH * keep_image.HEIGHT * 3)
     for (x, y), colour in pixels.items():
         index = 3 * (y * keep_image.WIDTH + x)
@@ -112,12 +156,21 @@ def canvas_with(pixels: dict[tuple[int, int], tuple[int, int, int]]) -> bytes:
 
 
 def px(x: int, y: int, colour: tuple[int, int, int]) -> bytes:
-    """Return one live-feed px entry."""
+    """Return one live-feed px entry.
+
+    @param x Horizontal canvas coordinate.
+    @param y Vertical canvas coordinate.
+    @param colour RGB colour of the pixel.
+    @return Six bytes: the 3-byte pixel position, then the RGB colour.
+    """
     return (y * keep_image.WIDTH + x).to_bytes(3, "big") + bytes(colour)
 
 
 def test_image() -> Image.Image:
-    """A 2 x 2 image at (10, 20): red, green, transparent, blue."""
+    """A 2 x 2 image at (10, 20): red, green, transparent, blue.
+
+    @return The RGBA image; the transparent pixel is at (0, 1).
+    """
     image = Image.new("RGBA", (2, 2), (0, 0, 0, 0))
     image.putpixel((0, 0), (255, 0, 0, 255))
     image.putpixel((1, 0), (0, 255, 0, 255))
@@ -126,7 +179,10 @@ def test_image() -> Image.Image:
 
 
 class LiveKeeperTests(unittest.TestCase):
+    """Tests for LiveKeeper, which tracks the wrong pixels of the image in `--live` mode."""
+
     def test_snapshot_and_changes(self) -> None:
+        """The snapshot and later px changes update the set of wrong pixels."""
         keeper = keep_image.LiveKeeper(test_image(), 10, 20)
         self.assertEqual(len(keeper.target), 3)
         keeper.load(canvas_with({(10, 20): (255, 0, 0)}))
@@ -141,12 +197,14 @@ class LiveKeeperTests(unittest.TestCase):
                          ["2001:678:ed0:1225:10:20:ff00:0000"])
 
     def test_tolerance(self) -> None:
+        """A colour within the tolerance on every channel counts as correct."""
         keeper = keep_image.LiveKeeper(test_image(), 10, 20, tolerance=4)
         keeper.load(canvas_with({(10, 20): (251, 4, 0), (11, 20): (0, 250, 0),
                                  (11, 21): (0, 0, 255)}))
         self.assertEqual(keeper.wrong, {20 * keep_image.WIDTH + 11})
 
     def test_a_sent_pixel_waits_before_it_is_sent_again(self) -> None:
+        """A sent pixel that is still wrong is sent again only after RESEND_AFTER seconds."""
         keeper = keep_image.LiveKeeper(test_image(), 10, 20)
         keeper.load(canvas_with({}))
         self.assertEqual(len(keeper.due(100.0)), 3)
@@ -158,6 +216,7 @@ class LiveKeeperTests(unittest.TestCase):
         self.assertEqual(len(keeper.due(102.5)), 1)
 
     def test_px_before_snapshot_and_outside_the_canvas_are_ignored(self) -> None:
+        """px entries that arrive before the snapshot or lie outside the canvas are ignored."""
         keeper = keep_image.LiveKeeper(test_image(), 10, 20)
         keeper.apply(px(10, 20, (1, 1, 1)))
         self.assertIsNone(keeper.mirror)
@@ -167,13 +226,25 @@ class LiveKeeperTests(unittest.TestCase):
 
 
 class LiveLoopTests(unittest.TestCase):
+    """Tests for live_loop(), the `--live` repair loop, with a mocked send_addresses()."""
+
     def test_repairs_follow_the_feed(self) -> None:
+        """Only wrong pixels are sent; a pixel painted over goes out through the next source."""
         events: queue.Queue = queue.Queue()
         stop = threading.Event()
         events.put(("snapshot", canvas_with({(10, 20): (255, 0, 0)})))
         calls = []
 
         def fake_send(addresses, fping, total_pixels=None, sources=(None,), first=0):
+            """Record a send; the first time, feed back the repaints and one overwrite.
+
+            @param addresses The pixel addresses to send.
+            @param fping Path of the fping program (unused).
+            @param total_pixels Total for the progress bar (unused).
+            @param sources Source addresses (unused).
+            @param first Index of the first source to use.
+            @return The number of addresses sent and 0 unreachable batches.
+            """
             calls.append((list(addresses), first))
             if len(calls) == 1:
                 # Our repaints appear, then someone paints over a pixel.
@@ -194,6 +265,7 @@ class LiveLoopTests(unittest.TestCase):
         self.assertIn("2 of 3 pixel(s) to paint", output.getvalue())
 
     def test_a_repair_war_is_reported_once(self) -> None:
+        """A pixel that is painted over again and again gives one repair-war warning."""
         # Another loop paints pixel (10, 20) back each time we repair it.
         events: queue.Queue = queue.Queue()
         stop = threading.Event()
@@ -201,6 +273,15 @@ class LiveLoopTests(unittest.TestCase):
         calls = []
 
         def fake_send(addresses, fping, total_pixels=None, sources=(None,), first=0):
+            """Record a send, then feed back the repair and another overwrite.
+
+            @param addresses The pixel addresses to send.
+            @param fping Path of the fping program (unused).
+            @param total_pixels Total for the progress bar (unused).
+            @param sources Source addresses (unused).
+            @param first Index of the first source to use (unused).
+            @return The number of addresses sent and 0 unreachable batches.
+            """
             calls.append(list(addresses))
             events.put(("px", px(10, 20, (255, 0, 0))))
             events.put(("px", px(10, 20, (7, 7, 7))))
@@ -218,6 +299,7 @@ class LiveLoopTests(unittest.TestCase):
         self.assertNotIn("re-sending", output.getvalue())
 
     def test_a_few_overwrites_are_no_war(self) -> None:
+        """A few repairs of the same pixel give no repair-war warning."""
         # The first painting does not count; four repairs of a pixel are
         # still no war.
         events: queue.Queue = queue.Queue()
@@ -226,6 +308,15 @@ class LiveLoopTests(unittest.TestCase):
         calls = []
 
         def fake_send(addresses, fping, total_pixels=None, sources=(None,), first=0):
+            """Record a send, feed back the painted pixels and, four times, an overwrite.
+
+            @param addresses The pixel addresses to send.
+            @param fping Path of the fping program (unused).
+            @param total_pixels Total for the progress bar (unused).
+            @param sources Source addresses (unused).
+            @param first Index of the first source to use (unused).
+            @return The number of addresses sent and 0 unreachable batches.
+            """
             calls.append(list(addresses))
             for x, y, colour in ((10, 20, (255, 0, 0)), (11, 20, (0, 255, 0)),
                                  (11, 21, (0, 0, 255))):
@@ -245,6 +336,7 @@ class LiveLoopTests(unittest.TestCase):
         self.assertNotIn("Warning", errors.getvalue())
 
     def test_live_and_canvas_url_exclude_each_other(self) -> None:
+        """`--live` together with `--canvas-url` is refused as a command-line error."""
         errors = io.StringIO()
         with redirect_stderr(errors), self.assertRaises(SystemExit):
             keep_image.main(["x.png", "--x", "0", "--y", "0", "--live",

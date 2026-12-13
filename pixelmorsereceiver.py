@@ -128,25 +128,41 @@ class MorseDecoder:
         @param dot Starting dot length in seconds.
         @param auto_speed Re-estimate the dot length from the received signal.
         """
-        self.emit = emit  ##< Output function for decoded text.
-        self.dot = dot  ##< Current dot length estimate, in seconds.
-        self.auto_speed = auto_speed  ##< Whether speed detection is on.
-        self.on = False  ##< Current pixel state.
-        self.since: float | None = None  ##< Time of the last change.
-        self.marks: list[float] = []  ##< On times of the current character.
-        self.in_word = False  ##< A character was emitted since the last space.
-        self.in_message = False  ##< Text was emitted since the last line break.
-        self.on_times: deque[float] = deque(maxlen=SPEED_SAMPLES)  ##< Recent on times.
-        self.gap_times: deque[float] = deque(maxlen=SPEED_SAMPLES)  ##< Recent in-character gaps.
+        ## Output function for decoded text.
+        self.emit = emit
+        ## Current dot length estimate, in seconds.
+        self.dot = dot
+        ## Whether speed detection is on.
+        self.auto_speed = auto_speed
+        ## Current pixel state.
+        self.on = False
+        ## Time of the last change.
+        self.since: float | None = None
+        ## On times of the current character.
+        self.marks: list[float] = []
+        ## A character was emitted since the last space.
+        self.in_word = False
+        ## Text was emitted since the last line break.
+        self.in_message = False
+        ## Recent on times.
+        self.on_times: deque[float] = deque(maxlen=SPEED_SAMPLES)
+        ## Recent in-character gaps.
+        self.gap_times: deque[float] = deque(maxlen=SPEED_SAMPLES)
 
     @property
     def wpm(self) -> float:
-        """Return the current speed estimate in words per minute."""
+        """Return the current speed estimate in words per minute.
+
+        @return Words per minute.
+        """
         return 1.2 / self.dot
 
     @property
     def pattern(self) -> str:
-        """Return the dots and dashes of the character being received."""
+        """Return the dots and dashes of the character being received.
+
+        @return A string of `.` and `-`; empty between characters.
+        """
         return "".join(self.classify(mark) for mark in self.marks)
 
     def classify(self, duration: float) -> str:
@@ -242,7 +258,8 @@ class MorseDecoder:
     def finish(self) -> None:
         """Emit the character still being received, if any."""
         if self.marks:
-            self.emit(MORSE.get(self.pattern, UNKNOWN))
+            pattern = self.pattern
+            self.emit(MORSE.get(pattern, UNKNOWN))
             self.marks = []
 
 
@@ -410,9 +427,12 @@ class StatusLine:
 
     def __init__(self) -> None:
         """Create an empty status line."""
-        self.count = 0  ##< Characters written so far, spaces excluded.
-        self.recent = ""  ##< Most recent text, for display.
-        self.shown = ""  ##< Text currently on the screen.
+        ## Characters written so far, spaces excluded.
+        self.count = 0
+        ## Most recent text, for display.
+        self.recent = ""
+        ## Text currently on the screen.
+        self.shown = ""
 
     def add(self, text: str) -> None:
         """Record text that was written to the file.

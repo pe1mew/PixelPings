@@ -96,6 +96,7 @@ BODY_BYTES = FRAME_BYTES - HEADER_BYTES - CRC_BYTES  ##< Largest message body.
 CHUNK_BYTES = BODY_BYTES - 5  ##< File bytes per DATA frame (C), phase 1.
 TAG_BYTES = 16  ##< Phase 2 Poly1305 tag size.
 SECURE_HEADER_BYTES = 4  ##< Phase 2 plaintext header size.
+
 ## Largest message body in phase 2.
 SECURE_BODY_BYTES = FRAME_BYTES - TAG_BYTES - SECURE_HEADER_BYTES
 SECURE_CHUNK_BYTES = SECURE_BODY_BYTES - 5  ##< File bytes per DATA frame (C), phase 2.
@@ -123,8 +124,10 @@ BOOTSTRAP_CHECK = 1.0  ##< Seconds between reads of the handshake frames.
 KEEPALIVE = 15.0  ##< Seconds without sending before a KEEPALIVE.
 PEER_TIMEOUT = 60.0  ##< Seconds without a valid frame before giving up.
 CLOSE_TIMEOUT = 30.0  ##< Seconds the initiator waits for CLOSE to be acknowledged.
-CLOSE_LINGER = 15.0  ##< Seconds the responder keeps running after CLOSE; more
-                     ##< than RETRANSMIT_TIMEOUT, so a resent CLOSE is answered.
+
+## Seconds the responder keeps running after CLOSE; more than
+## RETRANSMIT_TIMEOUT, so a resent CLOSE is answered.
+CLOSE_LINGER = 15.0
 MIN_SEED_BYTES = 16  ##< Shortest seed.
 MAX_LATENCY_SAMPLES = 100000  ##< Pixel delays kept for the summary.
 READ_TIMEOUT = 30.0  ##< Seconds without data before the stream is reopened.
@@ -151,6 +154,8 @@ DATA = 9  ##< Frame type: file data.
 FILE_DONE = 10  ##< Frame type: file received, with the hash result.
 FILE_CANCEL = 11  ##< Frame type: transfer cancelled.
 CLOSE = 12  ##< Frame type: connection closed.
+
+## Frame types that are acknowledged and resent when lost.
 RELIABLE_TYPES = {FILE_OFFER, FILE_ANSWER, DATA, FILE_DONE, FILE_CANCEL, CLOSE}
 ## Frame type names, for messages.
 TYPE_NAMES = {
@@ -229,13 +234,22 @@ def session_keys(shared: bytes, handshake_hash: bytes) -> tuple[bytes, bytes, by
 
 
 def x25519_public(key: X25519PrivateKey) -> bytes:
-    """Return the raw 32-byte public key of an X25519 private key."""
+    """Return the raw 32-byte public key of an X25519 private key.
+
+    @param key Private key.
+    @return 32 bytes.
+    """
     return key.public_key().public_bytes(serialization.Encoding.Raw,
                                          serialization.PublicFormat.Raw)
 
 
 def x25519_shared(key: X25519PrivateKey, peer: bytes) -> bytes | None:
-    """Return the X25519 shared secret, or None for an unusable peer key."""
+    """Return the X25519 shared secret, or None for an unusable peer key.
+
+    @param key Own private key.
+    @param peer Raw 32-byte public key of the peer.
+    @return 32 bytes, or None.
+    """
     try:
         return key.exchange(X25519PublicKey.from_public_bytes(peer))
     except ValueError:
@@ -263,6 +277,8 @@ def candidate_regions() -> list[Region]:
 
     In order of preference: the whole canvas, the horizontal bands from the
     top, then the vertical strips from the left.
+
+    @return Regions, most preferred first.
     """
     band, strip = HEIGHT // GRID_ROWS, WIDTH // GRID_COLUMNS
     return ([(0, 0, WIDTH, HEIGHT)]
@@ -271,12 +287,24 @@ def candidate_regions() -> list[Region]:
 
 
 def chunk_bytes(size: int, chunks: Iterable[int], chunk: int = CHUNK_BYTES) -> int:
-    """Return the number of file bytes in the given chunks of a file."""
+    """Return the number of file bytes in the given chunks of a file.
+
+    @param size File size in bytes.
+    @param chunks Chunk indexes.
+    @param chunk Chunk size in bytes.
+    @return Number of bytes.
+    """
     return sum(max(0, min(chunk, size - index * chunk)) for index in chunks)
 
 
 def rate_text(size: int, earlier: int, seconds: float) -> str:
-    """Describe a finished transfer: bytes, time, and the rate of this connection."""
+    """Describe a finished transfer: bytes, time, and the rate of this connection.
+
+    @param size File size in bytes.
+    @param earlier Bytes received in earlier connections.
+    @param seconds Duration of this connection.
+    @return One line of text.
+    """
     now = size - earlier
     text = f"{size} bytes in {seconds:.0f} s"
     if earlier:
@@ -285,7 +313,11 @@ def rate_text(size: int, earlier: int, seconds: float) -> str:
 
 
 def region_text(region: Region) -> str:
-    """Format a region as X,Y,W,H."""
+    """Format a region as X,Y,W,H.
+
+    @param region Region to format.
+    @return Text such as `0,0,1920,1080`.
+    """
     return ",".join(str(value) for value in region)
 
 
@@ -303,17 +335,33 @@ class PositionStream:
         @param direction 0 for initiator to responder, 1 for the reverse.
         @param region x0, y0, width and height of the region.
         """
-        self.key = key  ##< Position key.
-        self.direction = direction  ##< Direction byte, 0 or 1.
-        self.x0, self.y0, self.width, height = region
-        self.cells = (self.width * height) // 2  ##< Cells per direction (M).
-        self.limit = 2**32 - (2**32 % self.cells)  ##< Rejection bound.
-        self.block = 0  ##< Next SHA-256 block number.
-        self.words: deque[int] = deque()  ##< Unused words of the last block.
-        self.recent: deque[int] = deque()  ##< Last accepted cell numbers.
-        self.recent_set: set[int] = set()  ##< The same, for lookups.
-        self.frames: dict[int, tuple[int, ...]] = {}  ##< Positions per frame.
-        self.generated = 0  ##< Number of frames generated.
+        ## Position key.
+        self.key = key
+        ## Direction byte, 0 or 1.
+        self.direction = direction
+        x0, y0, width, height = region
+        ## Left edge of the region.
+        self.x0 = x0
+        ## Top edge of the region.
+        self.y0 = y0
+        ## Width of the region.
+        self.width = width
+        ## Cells per direction (M).
+        self.cells = (self.width * height) // 2
+        ## Rejection bound.
+        self.limit = 2**32 - (2**32 % self.cells)
+        ## Next SHA-256 block number.
+        self.block = 0
+        ## Unused words of the last block.
+        self.words: deque[int] = deque()
+        ## Last accepted cell numbers.
+        self.recent: deque[int] = deque()
+        ## The same, for lookups.
+        self.recent_set: set[int] = set()
+        ## Positions per frame.
+        self.frames: dict[int, tuple[int, ...]] = {}
+        ## Number of frames generated.
+        self.generated = 0
 
     def next_position(self) -> int:
         """Generate the next position.
@@ -406,7 +454,11 @@ def decode_frame(data: bytes, index: int) -> tuple[int, int, bytes] | None:
 
 
 def frame_nonce(index: int) -> bytes:
-    """Return the ChaCha20-Poly1305 nonce of a phase 2 frame (spec 12.2)."""
+    """Return the ChaCha20-Poly1305 nonce of a phase 2 frame (spec 12.2).
+
+    @param index Frame index.
+    @return 12 bytes: four zero bytes and the index as a big-endian uint64.
+    """
     return bytes(4) + struct.pack(">Q", index)
 
 
@@ -500,7 +552,11 @@ def safe_name(raw: bytes, transfer_id: int) -> str:
 
 
 def public_raw(key: Ed25519PublicKey) -> bytes:
-    """Return the 32 raw bytes of a public key."""
+    """Return the 32 raw bytes of a public key.
+
+    @param key Public key.
+    @return 32 bytes.
+    """
     return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
@@ -518,7 +574,11 @@ def fingerprint(key: Ed25519PublicKey) -> str:
 
 
 def raw_fingerprint(raw: bytes) -> str:
-    """Return the fingerprint of a raw public key, or a hex dump if invalid."""
+    """Return the fingerprint of a raw public key, or a hex dump if invalid.
+
+    @param raw Raw public key.
+    @return Fingerprint text.
+    """
     try:
         return fingerprint(Ed25519PublicKey.from_public_bytes(raw))
     except ValueError:
@@ -557,12 +617,18 @@ class Message:
         @param held Keep the frame on the canvas until it is released.
         @param on_ack Called with the time when the message is acknowledged.
         """
-        self.kind = kind  ##< Frame type.
-        self.body = body  ##< Message body.
-        self.reliable = kind in RELIABLE_TYPES  ##< Acknowledged and resent.
-        self.held = held  ##< Repaired until released.
-        self.retries = 0  ##< Retransmissions so far.
-        self.on_ack = on_ack  ##< Acknowledgement callback.
+        ## Frame type.
+        self.kind = kind
+        ## Message body.
+        self.body = body
+        ## Acknowledged and resent.
+        self.reliable = kind in RELIABLE_TYPES
+        ## Repaired until released.
+        self.held = held
+        ## Retransmissions so far.
+        self.retries = 0
+        ## Acknowledgement callback.
+        self.on_ack = on_ack
 
 
 class OutFrame:
@@ -576,18 +642,30 @@ class OutFrame:
         @param data FRAME_BYTES coded bytes.
         @param pixels Canvas positions, in slot order.
         """
-        self.index = index  ##< Frame index.
-        self.message = message  ##< Carried message.
-        self.held = message.held  ##< Repaired until released.
-        self.pixels = pixels  ##< Canvas positions.
-        self.colours = [data[3 * i:3 * i + 3] for i in range(FRAME_PIXELS)]  ##< Slot colours.
-        self.repairs = [0] * FRAME_PIXELS  ##< Repaints per slot.
-        self.unsent = FRAME_PIXELS  ##< Slots not yet sent once.
-        self.last_sent = 0.0  ##< Time the last pixel was sent.
-        self.active = True  ##< False once acknowledged, released or lost.
-        self.first_sent: list[float | None] = [None] * FRAME_PIXELS  ##< First send per slot.
-        self.seen = [False] * FRAME_PIXELS  ##< Slot's colour seen in the live feed.
-        self.queued = [False] * FRAME_PIXELS  ##< Slot waiting in the repair queue.
+        ## Frame index.
+        self.index = index
+        ## Carried message.
+        self.message = message
+        ## Repaired until released.
+        self.held = message.held
+        ## Canvas positions.
+        self.pixels = pixels
+        ## Slot colours.
+        self.colours = [data[3 * i:3 * i + 3] for i in range(FRAME_PIXELS)]
+        ## Repaints per slot.
+        self.repairs = [0] * FRAME_PIXELS
+        ## Slots not yet sent once.
+        self.unsent = FRAME_PIXELS
+        ## Time the last pixel was sent.
+        self.last_sent = 0.0
+        ## False once acknowledged, released or lost.
+        self.active = True
+        ## First send per slot.
+        self.first_sent: list[float | None] = [None] * FRAME_PIXELS
+        ## Slot's colour seen in the live feed.
+        self.seen = [False] * FRAME_PIXELS
+        ## Slot waiting in the repair queue.
+        self.queued = [False] * FRAME_PIXELS
 
 
 class OutStream:
@@ -598,16 +676,25 @@ class OutStream:
 
         @param positions The stream's positions.
         """
-        self.positions = positions  ##< Position generator.
-        self.next_index = 0  ##< Index of the next frame.
-        self.unacked: dict[int, OutFrame] = {}  ##< Reliable frames not acknowledged.
+        ## Position generator.
+        self.positions = positions
+        ## Index of the next frame.
+        self.next_index = 0
+        ## Reliable frames not acknowledged.
+        self.unacked: dict[int, OutFrame] = {}
 
     def floor(self) -> int:
-        """Return the oldest frame still to be acknowledged, or the next index."""
+        """Return the oldest frame still to be acknowledged, or the next index.
+
+        @return Frame index.
+        """
         return min(self.unacked, default=self.next_index)
 
     def window_open(self) -> bool:
-        """Return True if another reliable frame may be sent."""
+        """Return True if another reliable frame may be sent.
+
+        @return True if the window has room.
+        """
         return self.next_index - self.floor() < WINDOW
 
 
@@ -619,14 +706,22 @@ class InStream:
 
         @param positions The stream's positions.
         """
-        self.positions = positions  ##< Position generator.
-        self.base = 0  ##< Lowest frame index not yet received.
-        self.received: set[int] = set()  ##< Frames received above the base.
-        self.table: dict[int, int] = {}  ##< Expected position -> frame index.
-        self.filled_to = 0  ##< Frames below this index are in the table.
-        self.pending_ack = False  ##< Reliable frames received since the last ACK.
-        self.force_ack = False  ##< Send an ACK without waiting for the interval.
-        self.last_ack = -ACK_INTERVAL  ##< Time of the last ACK.
+        ## Position generator.
+        self.positions = positions
+        ## Lowest frame index not yet received.
+        self.base = 0
+        ## Frames received above the base.
+        self.received: set[int] = set()
+        ## Expected position -> frame index.
+        self.table: dict[int, int] = {}
+        ## Frames below this index are in the table.
+        self.filled_to = 0
+        ## Reliable frames received since the last ACK.
+        self.pending_ack = False
+        ## Send an ACK without waiting for the interval.
+        self.force_ack = False
+        ## Time of the last ACK.
+        self.last_ack = -ACK_INTERVAL
         self.expect()
 
     def expect(self) -> None:
@@ -665,7 +760,11 @@ class InStream:
         self.positions.forget_before(self.base)
 
     def wanted(self, index: int) -> bool:
-        """Return True if a frame is expected and not yet received."""
+        """Return True if a frame is expected and not yet received.
+
+        @param index Frame index.
+        @return True if the frame is wanted.
+        """
         return index >= self.base and index not in self.received
 
 
@@ -717,90 +816,151 @@ class Peer:
                connection without it; the responder then refuses requests
                without it. A responder without it accepts both phases.
         """
-        self.initiator = initiator  ##< Role.
-        self.seed = seed  ##< Seed bytes.
-        self.key = key  ##< Own private key.
-        self.own_key = public_raw(key.public_key())  ##< Own raw public key.
-        self.peer_key = peer_key  ##< Expected raw public key of the peer.
-        self.region: Region | None = None  ##< Region of the canvas, once known.
-        self.rate = rate  ##< Sending rate in pixels per second.
-        self.files = deque(files)  ##< Files still to send.
-        self.download_dir = download_dir  ##< Directory for received files.
-        self.overwrite = overwrite  ##< Replace existing files.
-        self.log = log  ##< Event reporter.
-        self.wall = wall  ##< Wall clock.
-        self.verbose = verbose  ##< Report every lost frame.
-        self.max_repairs = max_repairs  ##< Repaints per pixel of a frame not held.
-        self.encrypt = encrypt  ##< Ask for (initiator) or require (responder) phase 2.
-        self.encrypted = False  ##< This connection uses phase 2.
-        self.ephemeral: X25519PrivateKey | None = None  ##< Own ephemeral key, phase 2.
-        self.shared = b""  ##< X25519 shared secret until the keys are derived.
-        self.cipher_out: ChaCha20Poly1305 | None = None  ##< Cipher of own session frames.
-        self.cipher_in: ChaCha20Poly1305 | None = None  ##< Cipher of the peer's frames.
-        self.chunk = CHUNK_BYTES  ##< File bytes per DATA frame in this connection.
+        ## Role.
+        self.initiator = initiator
+        ## Seed bytes.
+        self.seed = seed
+        ## Own private key.
+        self.key = key
+        ## Own raw public key.
+        self.own_key = public_raw(key.public_key())
+        ## Expected raw public key of the peer.
+        self.peer_key = peer_key
+        ## Region of the canvas, once known.
+        self.region: Region | None = None
+        ## Sending rate in pixels per second.
+        self.rate = rate
+        ## Files still to send.
+        self.files = deque(files)
+        ## Directory for received files.
+        self.download_dir = download_dir
+        ## Replace existing files.
+        self.overwrite = overwrite
+        ## Event reporter.
+        self.log = log
+        ## Wall clock.
+        self.wall = wall
+        ## Report every lost frame.
+        self.verbose = verbose
+        ## Repaints per pixel of a frame not held.
+        self.max_repairs = max_repairs
+        ## Ask for (initiator) or require (responder) phase 2.
+        self.encrypt = encrypt
+        ## This connection uses phase 2.
+        self.encrypted = False
+        ## Own ephemeral key, phase 2.
+        self.ephemeral: X25519PrivateKey | None = None
+        ## X25519 shared secret until the keys are derived.
+        self.shared = b""
+        ## Cipher of own session frames.
+        self.cipher_out: ChaCha20Poly1305 | None = None
+        ## Cipher of the peer's frames.
+        self.cipher_in: ChaCha20Poly1305 | None = None
+        ## File bytes per DATA frame in this connection.
+        self.chunk = CHUNK_BYTES
 
-        self.boot = bootstrap_key(seed)  ##< K_boot.
-        self.out_direction = 0 if initiator else 1  ##< Direction of own frames.
-        self.boot_out: OutStream | None = None  ##< Handshake frames sent.
-        self.boot_in: PositionStream | None = None  ##< Handshake frames read.
+        ## K_boot.
+        self.boot = bootstrap_key(seed)
+        ## Direction of own frames.
+        self.out_direction = 0 if initiator else 1
+        ## Handshake frames sent.
+        self.boot_out: OutStream | None = None
+        ## Handshake frames read.
+        self.boot_in: PositionStream | None = None
         ## Responder: candidate region -> stream whose frame 0 may hold a HELLO.
         self.hello_streams: dict[Region, PositionStream] = {}
         if not initiator:
             for candidate in candidate_regions() if region is None else [region]:
                 self.hello_streams[candidate] = PositionStream(self.boot, 0, candidate)
-        self.boot_watch: set[int] = set()  ##< Positions of the handshake frames read.
+        ## Positions of the handshake frames read.
+        self.boot_watch: set[int] = set()
         ## Guard test pixels: position -> [colour, cell, appeared, reverted].
         self.probe: dict[int, list] = {}
-        self.probe_queue: deque[int] = deque()  ##< Test pixels still to send.
-        self.probe_last = 0.0  ##< Time the last test pixel was sent.
+        ## Test pixels still to send.
+        self.probe_queue: deque[int] = deque()
+        ## Time the last test pixel was sent.
+        self.probe_last = 0.0
         if region is not None:
             self._set_region(region)
         else:
             self._watch_bootstrap()
-        self.session_out: OutStream | None = None  ##< Session frames sent.
-        self.session_in: InStream | None = None  ##< Session frames read.
+        ## Session frames sent.
+        self.session_out: OutStream | None = None
+        ## Session frames read.
+        self.session_in: InStream | None = None
 
-        self.mirror = bytearray(PIXELS * 3)  ##< Copy of the canvas.
-        self.pending: deque[tuple[OutFrame, int]] = deque()  ##< Slots to send.
-        self.repairs: deque[tuple[OutFrame, int]] = deque()  ##< Slots to repaint.
-        self.checks: list[tuple[float, int, OutFrame, int]] = []  ##< Echo checks, a heap.
-        self.check_order = itertools.count()  ##< Tie-breaker for the heap.
-        self.control: deque[Message] = deque()  ##< Reliable control messages.
-        self.retransmit: deque[Message] = deque()  ##< Lost messages to resend.
-        self.tokens = 0.0  ##< Pixels that may be sent now.
-        self.last_emit: float | None = None  ##< Time of the last tick.
+        ## Copy of the canvas.
+        self.mirror = bytearray(PIXELS * 3)
+        ## Slots to send.
+        self.pending: deque[tuple[OutFrame, int]] = deque()
+        ## Slots to repaint.
+        self.repairs: deque[tuple[OutFrame, int]] = deque()
+        ## Echo checks, a heap.
+        self.checks: list[tuple[float, int, OutFrame, int]] = []
+        ## Tie-breaker for the heap.
+        self.check_order = itertools.count()
+        ## Reliable control messages.
+        self.control: deque[Message] = deque()
+        ## Lost messages to resend.
+        self.retransmit: deque[Message] = deque()
+        ## Pixels that may be sent now.
+        self.tokens = 0.0
+        ## Time of the last tick.
+        self.last_emit: float | None = None
 
         ## Connection state.
         self.state = ("hello" if region is not None else "probe") if initiator else "listen"
-        self.start_time: float | None = None  ##< Time of the first tick.
-        self.state_time = 0.0  ##< Time the current handshake step began.
-        self.last_boot_check = -BOOTSTRAP_CHECK  ##< Time of the last handshake read.
-        self.last_valid = 0.0  ##< Time of the last valid session frame.
-        self.last_built = 0.0  ##< Time the last session frame was built.
-        self.hello_body = b""  ##< HELLO body this session is based on.
-        self.handshake_hash = b""  ##< H.
-        self.held: list[OutFrame] = []  ##< Held frames of the handshake.
-        self.answered: set[bytes] = set()  ##< Nonces of the HELLOs answered.
-        self.refused: set[bytes] = set()  ##< Keys already reported as refused.
-        self.warned_plain = False  ##< Request without encryption reported.
-        self.close_time: float | None = None  ##< Time CLOSE was sent or received.
+        ## Time of the first tick.
+        self.start_time: float | None = None
+        ## Time the current handshake step began.
+        self.state_time = 0.0
+        ## Time of the last handshake read.
+        self.last_boot_check = -BOOTSTRAP_CHECK
+        ## Time of the last valid session frame.
+        self.last_valid = 0.0
+        ## Time the last session frame was built.
+        self.last_built = 0.0
+        ## HELLO body this session is based on.
+        self.hello_body = b""
+        ## H.
+        self.handshake_hash = b""
+        ## Held frames of the handshake.
+        self.held: list[OutFrame] = []
+        ## Nonces of the HELLOs answered.
+        self.answered: set[bytes] = set()
+        ## Keys already reported as refused.
+        self.refused: set[bytes] = set()
+        ## Request without encryption reported.
+        self.warned_plain = False
+        ## Time CLOSE was sent or received.
+        self.close_time: float | None = None
 
-        self.transfer_id = 0  ##< Last outgoing transfer ID.
-        self.tx: dict | None = None  ##< Outgoing transfer.
-        self.rx: dict | None = None  ##< Incoming transfer.
-        self.finished = False  ##< True when the peer has stopped.
-        self.exit_code = 0  ##< 0 if every transfer succeeded.
+        ## Last outgoing transfer ID.
+        self.transfer_id = 0
+        ## Outgoing transfer.
+        self.tx: dict | None = None
+        ## Incoming transfer.
+        self.rx: dict | None = None
+        ## True when the peer has stopped.
+        self.finished = False
+        ## 0 if every transfer succeeded.
+        self.exit_code = 0
+        ## Counters.
         self.stats = {"frames": 0, "resent": 0, "repairs": 0, "pixels": 0,
                       "received": 0, "sent_ok": 0, "received_ok": 0,
-                      "failed": 0, "painted_over": 0, "never_seen": 0}  ##< Counters.
+                      "failed": 0, "painted_over": 0, "never_seen": 0}
         ## Lost frames by the number of their pixels that were wrong on the canvas.
         self.lost_by_wrong = {"0": 0, "1": 0, "2": 0, "3+": 0}
         ## Positions of reliable session frames and held frames -> (frame, slot).
         self.own: dict[int, tuple[OutFrame, int]] = {}
-        self.latencies: list[float] = []  ##< Seconds until own pixels appeared.
-        self.unseen_since: float | None = None  ##< First send since own pixels last appeared.
-        self.unseen_count = 0  ##< Watched pixels sent since own pixels last appeared.
-        self.last_feed = 0.0  ##< Time of the last live-feed change.
+        ## Seconds until own pixels appeared.
+        self.latencies: list[float] = []
+        ## First send since own pixels last appeared.
+        self.unseen_since: float | None = None
+        ## Watched pixels sent since own pixels last appeared.
+        self.unseen_count = 0
+        ## Time of the last live-feed change.
+        self.last_feed = 0.0
 
     # ----- input -----------------------------------------------------------
 
@@ -855,6 +1015,11 @@ class Peer:
         The first time our colour appears, its delay is recorded. If the
         pixel changes to another colour after that, it was painted over, and
         it is repaired at once instead of at the next echo check (spec 15).
+
+        @param frame Frame the pixel belongs to.
+        @param slot Pixel slot in the frame.
+        @param colour New colour of the pixel, 3 bytes.
+        @param now Monotonic time.
         """
         if not frame.active:
             return
@@ -874,7 +1039,10 @@ class Peer:
         self.unseen_count = 0
 
     def _watched_sent(self, now: float) -> None:
-        """Note that a pixel whose appearance is watched was sent."""
+        """Note that a pixel whose appearance is watched was sent.
+
+        @param now Monotonic time.
+        """
         if self.unseen_since is None:
             self.unseen_since = now
         self.unseen_count += 1
@@ -884,6 +1052,8 @@ class Peer:
 
         None of our watched pixels appeared for BLOCK_SECONDS, although at
         least BLOCK_PIXELS were sent and the live feed shows other changes.
+
+        @param now Monotonic time.
         """
         if (self.unseen_since is not None and self.unseen_count >= BLOCK_PIXELS
                 and now - self.unseen_since >= BLOCK_SECONDS
@@ -895,13 +1065,20 @@ class Peer:
                 "Try again later, or from another network.")
 
     def _queue_repair(self, frame: OutFrame, slot: int) -> None:
-        """Queue a slot for repainting, if it may still be repaired."""
+        """Queue a slot for repainting, if it may still be repaired.
+
+        @param frame Frame the slot belongs to.
+        @param slot Pixel slot in the frame.
+        """
         if not frame.queued[slot] and (frame.held or frame.repairs[slot] < self.max_repairs):
             frame.queued[slot] = True
             self.repairs.append((frame, slot))
 
     def _retire(self, frame: OutFrame) -> None:
-        """Mark a frame inactive and stop watching its pixels."""
+        """Mark a frame inactive and stop watching its pixels.
+
+        @param frame Frame to retire.
+        """
         frame.active = False
         for position in frame.pixels:
             if self.own.get(position, (None,))[0] is frame:
@@ -914,6 +1091,7 @@ class Peer:
         @param positions Stream the frame belongs to.
         @param index Frame index.
         @param cipher Cipher of an encrypted stream, or None for a clear one.
+        @return `(type, floor delta, body)`, or None if the frame cannot be decoded yet.
         """
         mirror = self.mirror
         data = b"".join(
@@ -924,7 +1102,12 @@ class Peer:
         return decode_frame(data, index)
 
     def _process(self, frames: set[int], boot_touched: bool, now: float) -> None:
-        """Decode touched frames."""
+        """Decode touched frames.
+
+        @param frames Indexes of session frames with changed pixels.
+        @param boot_touched True if a handshake frame changed.
+        @param now Monotonic time.
+        """
         if boot_touched:
             self._check_bootstrap(now)
         session_in = self.session_in
@@ -962,7 +1145,11 @@ class Peer:
         return self._emit(now)
 
     def _emit(self, now: float) -> list[Pixel]:
-        """Return pixels within the rate budget."""
+        """Return pixels within the rate budget.
+
+        @param now Monotonic time.
+        @return Pixels to send now.
+        """
         elapsed = TICK if self.last_emit is None else now - self.last_emit
         self.last_emit = now
         self.tokens = min(self.tokens + self.rate * elapsed, self.rate * TICK + 1)
@@ -977,7 +1164,11 @@ class Peer:
         return pixels
 
     def _next_pixel(self, now: float) -> Pixel | None:
-        """Return the next pixel to send: a repair first, then frame slots."""
+        """Return the next pixel to send: a repair first, then frame slots.
+
+        @param now Monotonic time.
+        @return The pixel, or None if there is nothing to send.
+        """
         if self.state == "probe":
             if not self.probe_queue:
                 return None
@@ -1001,7 +1192,13 @@ class Peer:
                 return self._sent(frame, slot, now)
 
     def _sent(self, frame: OutFrame, slot: int, now: float) -> Pixel:
-        """Record that a slot is sent and schedule its echo check."""
+        """Record that a slot is sent and schedule its echo check.
+
+        @param frame Frame the slot belongs to.
+        @param slot Pixel slot in the frame.
+        @param now Monotonic time.
+        @return The pixel to send.
+        """
         if not frame.seen[slot] and self.own.get(frame.pixels[slot], (None,))[0] is frame:
             self._watched_sent(now)
         frame.last_sent = now
@@ -1011,7 +1208,10 @@ class Peer:
         return frame.pixels[slot], frame.colours[slot]
 
     def _run_checks(self, now: float) -> None:
-        """Compare sent pixels with the mirror and queue repairs (spec 15)."""
+        """Compare sent pixels with the mirror and queue repairs (spec 15).
+
+        @param now Monotonic time.
+        """
         while self.checks and self.checks[0][0] <= now:
             _, _, frame, slot = heapq.heappop(self.checks)
             if not frame.active:
@@ -1070,6 +1270,7 @@ class Peer:
         KEEPALIVE when idle.
 
         @return True if a frame was queued.
+        @param now Monotonic time.
         """
         stream, session_in = self.session_out, self.session_in
         if stream is None or session_in is None or self.state != "established":
@@ -1099,7 +1300,10 @@ class Peer:
     # ----- timers ----------------------------------------------------------
 
     def _timers(self, now: float) -> None:
-        """Run handshake, retransmission and connection timers."""
+        """Run handshake, retransmission and connection timers.
+
+        @param now Monotonic time.
+        """
         if self.state == "probe":
             if not self.probe_queue and now - self.probe_last >= PROBE_WAIT:
                 self._choose_region(now)
@@ -1169,7 +1373,10 @@ class Peer:
             self.retransmit.append(message)
 
     def _fail(self, reason: str) -> None:
-        """Stop with an error."""
+        """Stop with an error.
+
+        @param reason Error message for the log.
+        """
         self.log(f"Error: {reason}")
         self._abort_transfers()
         self.state = "failed"
@@ -1214,7 +1421,10 @@ class Peer:
     # ----- region ----------------------------------------------------------
 
     def _set_region(self, region: Region) -> None:
-        """Use a region for the handshake and the session."""
+        """Use a region for the handshake and the session.
+
+        @param region Region to use.
+        """
         self.region = region
         self.boot_out = OutStream(PositionStream(self.boot, self.out_direction, region))
         self.boot_in = PositionStream(self.boot, 1 - self.out_direction, region)
@@ -1253,7 +1463,10 @@ class Peer:
         self.log(f"Testing {len(self.probe)} pixels for guarded areas.")
 
     def _choose_region(self, now: float) -> None:
-        """Pick the region whose test pixels fared best, then send HELLO."""
+        """Pick the region whose test pixels fared best, then send HELLO.
+
+        @param now Monotonic time.
+        """
         cells: dict[tuple[int, int], list[int]] = {}
         reverted = lost = 0
         for _, cell, appeared, was_reverted in self.probe.values():
@@ -1267,6 +1480,11 @@ class Peer:
         cell_width, cell_height = WIDTH // GRID_COLUMNS, HEIGHT // GRID_ROWS
 
         def score(region: Region) -> float:
+            """Return the share of test pixels painted back in a region.
+
+            @param region Candidate region.
+            @return A fraction from 0 to 1; lower is better.
+            """
             x0, y0, width, height = region
             inside = [counts for (column, row), counts in cells.items()
                       if x0 <= column * cell_width < x0 + width
@@ -1302,7 +1520,10 @@ class Peer:
     # ----- handshake -------------------------------------------------------
 
     def _send_hello(self, now: float) -> None:
-        """Paint a new HELLO (spec section 16)."""
+        """Paint a new HELLO (spec section 16).
+
+        @param now Monotonic time.
+        """
         x0, y0, width, height = self.region
         caps, ephemeral = 0, bytes(32)
         if self.encrypt:
@@ -1319,14 +1540,21 @@ class Peer:
         self.state_time = now
 
     def _hash(self, reply_without_signature: bytes) -> bytes:
-        """Return the handshake hash H."""
+        """Return the handshake hash H.
+
+        @param reply_without_signature HELLO-REPLY body without its signature.
+        @return 32 bytes.
+        """
         return hashlib.sha256(
             b"pixelTransfer v1" + hashlib.sha256(self.seed).digest()
             + self.hello_body + reply_without_signature
         ).digest()
 
     def _check_bootstrap(self, now: float) -> None:
-        """Read the handshake frames that are relevant in this state."""
+        """Read the handshake frames that are relevant in this state.
+
+        @param now Monotonic time.
+        """
         self.last_boot_check = now
         if self.initiator and self.state == "hello":
             decoded = self._read(self.boot_in, 0)
@@ -1349,7 +1577,14 @@ class Peer:
 
     def _parameters_match(self, version: int, size: int, region: tuple,
                           expected: Region | None) -> bool:
-        """Check the version, frame size and region of a handshake message."""
+        """Check the version, frame size and region of a handshake message.
+
+        @param version Protocol version in the message.
+        @param size Frame size in pixels in the message.
+        @param region Region in the message, as `(x, y, width, height)`.
+        @param expected Region the message must name.
+        @return True if all three match.
+        """
         return version == VERSION and size == FRAME_PIXELS and tuple(region) == expected
 
     def _hello_fields(self, body: bytes, region: Region) -> tuple[int, bytes] | None:
@@ -1379,7 +1614,11 @@ class Peer:
         return stamp, nonce
 
     def _refuse(self, raw_key: bytes, what: str) -> None:
-        """Report a refused key, once per key."""
+        """Report a refused key, once per key.
+
+        @param raw_key Raw public key that was refused.
+        @param what What the key sent, for the message.
+        """
         if raw_key not in self.refused:
             self.refused.add(raw_key)
             self.log(f"Refused {what} from unknown key {raw_fingerprint(raw_key)}.")
@@ -1422,7 +1661,11 @@ class Peer:
         self.log(f"Connection request received{where}; replied.")
 
     def _on_reply(self, body: bytes, now: float) -> None:
-        """Check a HELLO-REPLY and answer with AUTH (initiator)."""
+        """Check a HELLO-REPLY and answer with AUTH (initiator).
+
+        @param body HELLO-REPLY body.
+        @param now Monotonic time.
+        """
         size = struct.calcsize(REPLY_FORMAT)
         try:
             fields = struct.unpack(REPLY_FORMAT, body[:size])
@@ -1460,7 +1703,11 @@ class Peer:
         self.log(f"Peer {raw_fingerprint(responder_key)} answered; authenticating.")
 
     def _on_auth(self, body: bytes, now: float) -> None:
-        """Check AUTH and start the session (responder)."""
+        """Check AUTH and start the session (responder).
+
+        @param body AUTH body.
+        @param now Monotonic time.
+        """
         initiator_key, signature = body[:32], body[32:96]
         if len(signature) != 64:
             return
@@ -1493,7 +1740,10 @@ class Peer:
         self.session_in = InStream(PositionStream(key, 1 - out_direction, self.region))
 
     def _established(self, now: float) -> None:
-        """Enter the established state."""
+        """Enter the established state.
+
+        @param now Monotonic time.
+        """
         self.state = "established"
         self.last_valid = self.last_built = now
         how = "encrypted" if self.encrypted else "not encrypted"
@@ -1505,7 +1755,12 @@ class Peer:
     # ----- session ---------------------------------------------------------
 
     def _on_session_frame(self, kind: int, body: bytes, now: float) -> None:
-        """Handle a valid session frame."""
+        """Handle a valid session frame.
+
+        @param kind Frame type.
+        @param body Message body.
+        @param now Monotonic time.
+        """
         self.last_valid = now
         if self.state == "auth":
             self._established(now)
@@ -1526,7 +1781,11 @@ class Peer:
                 self.log(f"Ignored a malformed message of type {kind}.")
 
     def _on_ack(self, body: bytes, now: float) -> None:
-        """Process a selective ACK (spec section 14)."""
+        """Process a selective ACK (spec section 14).
+
+        @param body ACK body.
+        @param now Monotonic time.
+        """
         base, acked = decode_ack(body)
         stream = self.session_out
         for index, frame in list(stream.unacked.items()):
@@ -1541,7 +1800,11 @@ class Peer:
                 self._lost(frame, f"{later} later frames acknowledged")
 
     def _on_close(self, body: bytes, now: float) -> None:
-        """The peer closes the connection."""
+        """The peer closes the connection.
+
+        @param body CLOSE body.
+        @param now Monotonic time.
+        """
         if self.close_time is None:
             self.log("Peer closed the connection.")
             self.close_time = now
@@ -1550,7 +1813,10 @@ class Peer:
     # ----- sending files ---------------------------------------------------
 
     def _next_file(self, now: float) -> None:
-        """Offer the next file, or close the connection when all are sent."""
+        """Offer the next file, or close the connection when all are sent.
+
+        @param now Monotonic time.
+        """
         while self.files:
             path = Path(self.files.popleft())
             try:
@@ -1583,7 +1849,10 @@ class Peer:
             self.close_time = now
 
     def _next_data(self) -> Message | None:
-        """Return the next DATA message of the outgoing transfer, if any."""
+        """Return the next DATA message of the outgoing transfer, if any.
+
+        @return The message, or None if no chunk may be sent now.
+        """
         tx = self.tx
         if tx is None or tx["state"] != "sending":
             return None
@@ -1599,13 +1868,20 @@ class Peer:
                        on_ack=lambda now, tx=tx: self._chunk_acked(tx))
 
     def _chunk_acked(self, tx: dict) -> None:
-        """Count an acknowledged chunk."""
+        """Count an acknowledged chunk.
+
+        @param tx Outgoing transfer.
+        """
         tx["acked"] += 1
         if tx["acked"] >= tx["chunks"] and tx["state"] == "sending":
             tx["state"] = "waiting"
 
     def _on_answer(self, body: bytes, now: float) -> None:
-        """The peer accepted or refused an offer."""
+        """The peer accepted or refused an offer.
+
+        @param body FILE-ANSWER body.
+        @param now Monotonic time.
+        """
         head = struct.calcsize(ANSWER_FORMAT)
         transfer_id, status, first = struct.unpack(ANSWER_FORMAT, body[:head])
         tx = self.tx
@@ -1638,7 +1914,11 @@ class Peer:
             self._next_file(now)
 
     def _on_done(self, body: bytes, now: float) -> None:
-        """The peer received a whole file."""
+        """The peer received a whole file.
+
+        @param body FILE-DONE body.
+        @param now Monotonic time.
+        """
         transfer_id, status = struct.unpack(">BB", body[:2])
         tx = self.tx
         if tx is None or transfer_id != tx["id"]:
@@ -1657,8 +1937,16 @@ class Peer:
         self._next_file(now)
 
     def _drop_data(self, transfer_id: int) -> None:
-        """Stop resending DATA of a transfer that the peer has finished."""
+        """Stop resending DATA of a transfer that the peer has finished.
+
+        @param transfer_id ID of the finished transfer.
+        """
         def is_data(message: Message) -> bool:
+            """Return True for a DATA message of this transfer.
+
+            @param message Queued message.
+            @return True if the message is to be dropped.
+            """
             return message.kind == DATA and message.body[0] == transfer_id
 
         stream = self.session_out
@@ -1669,7 +1957,11 @@ class Peer:
         self.retransmit = deque(m for m in self.retransmit if not is_data(m))
 
     def _on_cancel(self, body: bytes, now: float) -> None:
-        """The peer cancelled a transfer."""
+        """The peer cancelled a transfer.
+
+        @param body FILE-CANCEL body.
+        @param now Monotonic time.
+        """
         transfer_id = body[0]
         if self.rx is not None and self.rx["id"] == transfer_id and self.rx["state"] == "receiving":
             self.log("Peer cancelled the transfer.")
@@ -1703,11 +1995,19 @@ class Peer:
 
     @staticmethod
     def _map_path(part: Path) -> Path:
-        """Return the chunk map file of a `.part` file."""
+        """Return the chunk map file of a `.part` file.
+
+        @param part Path of the `.part` file.
+        @return Path of the map file.
+        """
         return part.with_name(part.name + ".map")
 
     def _save_map(self, now: float, force: bool = False) -> None:
-        """Write the incoming transfer's chunk map, at most every 2 s."""
+        """Write the incoming transfer's chunk map, at most every 2 s.
+
+        @param now Monotonic time.
+        @param force Write now, however recent the last write.
+        """
         rx = self.rx
         if rx is None or (not force and now - rx["saved"] < MAP_SAVE_INTERVAL):
             return
@@ -1732,6 +2032,12 @@ class Peer:
 
         A map written with another chunk size (the other phase) is converted:
         a chunk counts as held if all its bytes are in chunks held there.
+
+        @param part Path of the `.part` file.
+        @param size File size in bytes.
+        @param digest SHA-256 hash of the file.
+        @param chunks Number of chunks of the file in this connection.
+        @return One byte per chunk, nonzero if held; or None if there is no usable map.
         """
         try:
             data = self._map_path(part).read_bytes()
@@ -1769,14 +2075,21 @@ class Peer:
         return have
 
     def _remove_map(self, part: Path) -> None:
-        """Delete the chunk map of a `.part` file."""
+        """Delete the chunk map of a `.part` file.
+
+        @param part Path of the `.part` file.
+        """
         try:
             self._map_path(part).unlink()
         except OSError:
             pass
 
     def _on_offer(self, body: bytes, now: float) -> None:
-        """Check a file offer and accept or refuse it."""
+        """Check a file offer and accept or refuse it.
+
+        @param body FILE-OFFER body.
+        @param now Monotonic time.
+        """
         head = struct.calcsize(OFFER_FORMAT)
         transfer_id, size, digest, name_length = struct.unpack(OFFER_FORMAT, body[:head])
         fields = body[:head + name_length]
@@ -1825,7 +2138,11 @@ class Peer:
             self._finish_rx(now)
 
     def _on_data(self, body: bytes, now: float) -> None:
-        """Store a received chunk."""
+        """Store a received chunk.
+
+        @param body DATA body.
+        @param now Monotonic time.
+        """
         transfer_id, chunk = struct.unpack(">BI", body[:5])
         data = body[5:]
         rx = self.rx
@@ -1845,7 +2162,10 @@ class Peer:
             self._save_map(now)
 
     def _finish_rx(self, now: float) -> None:
-        """Check the hash of a complete file and report the result."""
+        """Check the hash of a complete file and report the result.
+
+        @param now Monotonic time.
+        """
         rx = self.rx
         rx["file"].close()
         rx["state"] = "done"
@@ -1869,7 +2189,10 @@ class Peer:
     # ----- status ----------------------------------------------------------
 
     def summary(self) -> str:
-        """Return the counters for the end of a run, one or more lines."""
+        """Return the counters for the end of a run, one or more lines.
+
+        @return Text for the log.
+        """
         stats = self.stats
         lines = [f"Summary: {stats['frames']} frames sent, {stats['resent']} resent; "
                  f"{stats['pixels']} pixels sent, {stats['repairs']} of them repairs; "
@@ -1890,7 +2213,10 @@ class Peer:
         return "\n".join(lines)
 
     def status(self) -> str:
-        """Return a one-line progress summary."""
+        """Return a one-line progress summary.
+
+        @return One line of text.
+        """
         parts = [self.state]
         if self.tx is not None:
             done = min(self.tx["acked"] * self.chunk, self.tx["size"])
@@ -2031,7 +2357,11 @@ def fetch_config(server: str) -> dict:
 
 
 def prefix_groups(prefix: str) -> str:
-    """Return the first four groups of an IPv6 /64 prefix such as `2001:db8::/64`."""
+    """Return the first four groups of an IPv6 /64 prefix such as `2001:db8::/64`.
+
+    @param prefix Prefix with a length of 64.
+    @return Text such as `2001:db8:0:0`.
+    """
     network = ipaddress.IPv6Network(prefix, strict=False)
     groups = network.network_address.exploded.split(":")[:4]
     return ":".join(f"{int(group, 16):x}" for group in groups)
@@ -2160,15 +2490,24 @@ class Pinger:
         @throws OSError If neither a socket nor fping is available, or the
                 source address cannot be used.
         """
-        self.prefix = prefix  ##< Address prefix.
-        self.fping = None  ##< fping path, if used.
-        self.sock = None  ##< ICMPv6 socket, if used.
-        self.method = ""  ##< Description of the method in use.
-        self.sequence = 0  ##< Echo sequence number.
-        self.ident = int.from_bytes(os.urandom(2), "big")  ##< Echo identifier.
-        self.running: list[subprocess.Popen] = []  ##< fping processes.
-        self.errors = 0  ##< Pings that could not be sent.
-        self.source = source  ##< Source address, or None.
+        ## Address prefix.
+        self.prefix = prefix
+        ## fping path, if used.
+        self.fping = None
+        ## ICMPv6 socket, if used.
+        self.sock = None
+        ## Description of the method in use.
+        self.method = ""
+        ## Echo sequence number.
+        self.sequence = 0
+        ## Echo identifier.
+        self.ident = int.from_bytes(os.urandom(2), "big")
+        ## fping processes.
+        self.running: list[subprocess.Popen] = []
+        ## Pings that could not be sent.
+        self.errors = 0
+        ## Source address, or None.
+        self.source = source
         origin = f" from {source}" if source else ""
         for kind, method in ((socket.SOCK_DGRAM, "ICMPv6 datagram socket"),
                              (socket.SOCK_RAW, "raw ICMPv6 socket")):
@@ -2191,12 +2530,20 @@ class Pinger:
         self.fping, self.method = fping, "fping" + origin
 
     def address(self, position: int, colour: bytes) -> str:
-        """Return the ping address that paints a pixel."""
+        """Return the ping address that paints a pixel.
+
+        @param position Canvas pixel index.
+        @param colour RGB colour, 3 bytes.
+        @return IPv6 address.
+        """
         y, x = divmod(position, WIDTH)
         return f"{self.prefix}:{x}:{y}:{colour[0]:02x}{colour[1]:02x}:{colour[2]:02x}00"
 
     def send(self, pixels: list[Pixel]) -> None:
-        """Send one ping per pixel, without waiting for replies."""
+        """Send one ping per pixel, without waiting for replies.
+
+        @param pixels Pixels as `(position, colour)`.
+        """
         if not pixels:
             return
         addresses = [self.address(position, colour) for position, colour in pixels]
@@ -2280,14 +2627,20 @@ def run_peer(peer: Peer, server: str, pinger: Pinger) -> int:
 
 
 def show_status(text: str) -> None:
-    """Show text on the status line of the terminal."""
+    """Show text on the status line of the terminal.
+
+    @param text One line, without a line break.
+    """
     if sys.stderr.isatty():
         sys.stderr.write("\r\033[K" + text[:150])
         sys.stderr.flush()
 
 
 def log_line(text: str) -> None:
-    """Print an event above the status line."""
+    """Print an event above the status line.
+
+    @param text Event text.
+    """
     if sys.stderr.isatty():
         sys.stderr.write("\r\033[K")
     print(time.strftime("%H:%M:%S ") + text, file=sys.stderr, flush=True)
@@ -2296,7 +2649,12 @@ def log_line(text: str) -> None:
 # ----- command line --------------------------------------------------------
 
 def parse_region(text: str) -> Region | None:
-    """Parse `X,Y,W,H`, or `auto` for None, for argparse."""
+    """Parse `X,Y,W,H`, or `auto` for None, for argparse.
+
+    @param text Command-line value.
+    @return The region, or None for `auto`.
+    @throws argparse.ArgumentTypeError If the text is not a valid region.
+    """
     if text == "auto":
         return None
     try:
@@ -2309,7 +2667,12 @@ def parse_region(text: str) -> Region | None:
 
 
 def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    """Run `listen` or `send`."""
+    """Run `listen` or `send`.
+
+    @param args Parsed command line.
+    @param parser Parser, for error messages.
+    @return Exit status.
+    """
     problem = check_region(args.region) if args.region is not None else None
     if problem:
         parser.error(problem)

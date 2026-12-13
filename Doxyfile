@@ -1,0 +1,60 @@
+# Doxygen configuration for the Pixelpings experiments.
+# Run `doxygen` in this folder; the HTML ends up in docs/html/index.html.
+# Settings left out keep doxygen's defaults.
+
+PROJECT_NAME           = "PixelPings"
+PROJECT_BRIEF          = "Experiments with the Pixelpings IPv6 canvas"
+OUTPUT_DIRECTORY       = docs
+CREATE_SUBDIRS         = NO
+
+# Sources: the scripts, their tests, and the documents; the readme is
+# the main page.
+INPUT                  = readme.md \
+                         pixelMorse.md \
+                         pixelTransfer.md \
+                         pixelTransferGuide.md \
+                         contributing.md \
+                         code_of_conduct.md \
+                         license.md \
+                         send_image.py \
+                         keep_image.py \
+                         pixelheatmap.py \
+                         pixelmorsesender.py \
+                         pixelmorsereceiver.py \
+                         pixeltransfer.py \
+                         test_send_image.py \
+                         test_keep_image.py \
+                         test_pixeltransfer.py
+USE_MDFILE_AS_MAINPAGE = readme.md
+INPUT_ENCODING         = UTF-8
+MARKDOWN_ID_STYLE      = GITHUB
+TOC_INCLUDE_HEADINGS   = 3
+
+# Python: read docstrings as doxygen comment blocks, so @param, @return
+# and @throws inside them work.
+PYTHON_DOCSTRING       = NO
+OPTIMIZE_OUTPUT_JAVA   = YES
+JAVADOC_AUTOBRIEF      = YES
+
+# Document private helpers (leading underscore) too.
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+HIDE_UNDOC_MEMBERS     = NO
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+
+# Warnings: report everything that is not documented.
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO
+WARN_IF_INCOMPLETE_DOC = YES
+WARN_LOGFILE           = docs/doxygen-warnings.log
+
+# Output: HTML only.
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+GENERATE_TREEVIEW      = YES
+HAVE_DOT               = NO
