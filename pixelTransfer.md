@@ -150,7 +150,8 @@ are files; the tool takes their paths as arguments (section 8).
 
 Common options: `--region X,Y,W,H` or `--region auto` (the default, section
 11.4), `--rate PX_PER_S` (at most 100, default 95), `--repairs N` (section
-15), `-v`, `--server URL`, `--prefix`, `--fping PATH`; for `listen`, `--dir`
+15), `-v`, `--server URL`, `--prefix`, `--fping PATH`, `--source ADDRESS` (the
+address, and so the /64, to send from); for `listen`, `--dir`
 and `--overwrite`. `listen --encrypt` refuses connections that do not use
 phase 2. The [guide](pixelTransferGuide.md#options) describes every option.
 
@@ -224,13 +225,14 @@ only add up to 100 ms of delay.
 
 The server may ignore every ping from a /64 for a while: it still answers
 the pings, but paints nothing. This is not documented. In live tests it
-happened four times, after 16,000 to 42,000 pixels from one /64 sent over 5
-to 43 minutes, and lasted 30 to 60 minutes; no single count or rate
-explains all four. Retransmissions cannot help, so a peer stops with a clear error
+happened six times, after 16,000 to 42,000 pixels from one /64 sent over 5
+to 43 minutes, and lasted 5 to 60 minutes; no single count or rate
+explains all six. Retransmissions cannot help, so a peer stops with a clear error
 when none of the pixels it watches (test pixels, reliable session frames
 and held frames) appeared for 20 s, while at least 300 of them were sent
 and the live feed showed other changes in the last 5 s. The initiator also
-stops if none of its guard test pixels appeared (section 11.4).
+stops if none of its guard test pixels appeared (section 11.4). A host
+with more than one /64 can resume at once from another one (`--source`).
 
 ## 10. Capacity
 

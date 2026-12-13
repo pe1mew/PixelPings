@@ -51,6 +51,9 @@ specified but not implemented.
 - **The file arrives intact or not at all**: the receiver checks the
   SHA-256 hash that the sender signed before it renames the file.
 - **Interrupted transfers resume**, sending only what is missing.
+- **A host with several /64s** can choose which one to send from
+  (`--source`), so one machine can run both parties, or carry on from
+  another /64 when one is blocked.
 - **The speed** is at most about 260 bytes per second at the default rate
   of 95 pixels per second: 10 kB in under a minute, 100 kB in about seven.
 
@@ -267,7 +270,9 @@ answers the pings, but paints nothing. This is not documented; see
 not help then, so the tool detects it. A peer stops with a clear error
 when none of the pixels it watches appeared for 20 seconds, while it sent
 at least 300 of them and the live feed showed other changes. The sender
-also stops at the guard test if none of its test pixels appeared.
+also stops at the guard test if none of its test pixels appeared. Run the
+same command later to resume, or right away from another /64 with
+`--source`.
 
 ### 2.11 Closing
 
@@ -309,6 +314,62 @@ receiver without an error if no file was in progress.
 
 To check that pings from a network reach the canvas, paint a test pixel
 with the site's builder, or with `send_image.py`, and watch for it.
+
+### Several /64s on one host
+
+Many home connections get a /56 from the provider: 256 /64 networks. A
+router that puts some of them on separate VLANs gives one host several
+/64s, and `--source` chooses which one a peer sends from. That allows
+running `listen` and `send` on the same host, each from its own /64, or
+continuing from a second /64 while the first is blocked.
+
+On a Linux host with netplan and systemd-networkd, with the VLANs tagged
+on the host's switch port (examples with VLANs 30 and 31 and the
+documentation prefix `2001:db8`):
+
+1. **VLAN interfaces**, in a netplan file that sorts after the one that
+   defines the parent interface (netplan reads files alphabetically and
+   must know the parent first), for example `/etc/netplan/99_vlans.yaml`:
+
+   ```yaml
+   network:
+     version: 2
+     renderer: networkd
+     vlans:
+       vlan30: {id: 30, link: enp3s0, dhcp4: false, accept-ra: true, ipv6-privacy: false}
+       vlan31: {id: 31, link: enp3s0, dhcp4: false, accept-ra: true, ipv6-privacy: false}
+   ```
+
+   Apply it with `sudo netplan try`, which rolls back by itself if the
+   connection is lost. Each VLAN should get an address in its /64 from
+   the router's advertisements (`ip -6 -br addr`).
+
+2. **Source routing.** Each VLAN's router advertisement adds a default
+   route, and with several of them the system may send a packet out of
+   one VLAN with the address of another, which the router may drop. Give
+   each extra VLAN its own routing table and a rule for its /64, in a
+   networkd drop-in such as
+   `/etc/systemd/network/10-netplan-vlan30.network.d/50-source-routing.conf`
+   (create the folder first):
+
+   ```ini
+   [IPv6AcceptRA]
+   RouteTable=130
+
+   [RoutingPolicyRule]
+   From=2001:db8:0:30::/64
+   Table=130
+   Family=ipv6
+   ```
+
+   The same for VLAN 31 with table 131, then
+   `sudo networkctl reload && sudo networkctl reconfigure vlan30 vlan31`.
+   `ip -6 route get 2001:678:ed0:1225:1:1:ff00:0 from ADDRESS` shows which
+   interface a source address uses.
+
+3. **Choose the /64** with `--source vlan30` (an interface name, Linux
+   only) or `--source 2001:db8:0:30::5` (an address). Without it, the
+   system chooses, and the main table's /64 is used.
 
 ## 4. Preparing keys and a seed
 
@@ -389,6 +450,7 @@ receives. To send the other way, swap the commands and the keys.
 | `--server URL` | `https://pixelpings.ffmuc.net` | Server to use. |
 | `--prefix GROUPS` | from the server | First four groups of the canvas address prefix. |
 | `--fping PATH` | none | fping executable, if no ICMPv6 socket can be opened. |
+| `--source ADDRESS` or `INTERFACE` | chosen by the system | Send pings from this IPv6 address, or from the stable global address of this interface (Linux). The server counts this address's /64. |
 | `--dir DIR` | `.` | `listen` only: where received files go. |
 | `--overwrite` | off | `listen` only: replace existing files instead of refusing them. |
 | `--encrypt` | off | Phase 2; not implemented yet, so it stops with an error. |
@@ -527,7 +589,8 @@ download.
 | Sender stays at `Waiting for the peer.`, then `no connection within the handshake timeout` | The receiver did not see the HELLO, or did not accept it. | Start the receiver; check that both use the same seed file; with a fixed `--region`, the same region on both sides; check the receiver's log for `Refused ...`. |
 | `Refused reply from unknown key SHA256:...` or `Refused authentication from unknown key ...` | The other party uses a key that is not in your peer key file. | Check the `--peer-key` files and compare fingerprints. |
 | `Peer refused NAME: file exists.` | The receiver already has a file of that name. | Rename it, or start `listen` with `--overwrite`. |
-| `Error: none of the test pixels appeared on the canvas ...` or `Error: none of the last N pixels sent appeared ...` | The server ignores pings from your /64 ([section 2.10](#210-when-the-server-stops-painting-your-pixels)). | Wait: so far this lasted 30 to 60 minutes. Then run the same command again; the transfer resumes. |
+| `Error: none of the test pixels appeared on the canvas ...` or `Error: none of the last N pixels sent appeared ...` | The server ignores pings from your /64 ([section 2.10](#210-when-the-server-stops-painting-your-pixels)). | Wait: so far this lasted 5 to 60 minutes. Then run the same command again; the transfer resumes. With another /64, resume from there at once with `--source`. |
+| `cannot send from ADDRESS: ...` or `interface NAME has no usable global IPv6 address` | The `--source` address is not on this host, or the interface has no address in its /64 yet. | Check `ip -6 -br addr`; on a new VLAN, check that router advertisements arrive. |
 | Many lost frames with most pixels **painted over** | The region is guarded, or very busy. | Use the automatic region (the default). If it chose the whole canvas, try a strip or band with `--region` on both sides. |
 | Many lost frames with pixels **never appeared**, but not all | Ping loss on the way, or the rate limit. | Try a lower `--rate`. |
 | Many frames lost with **0 pixels wrong** | ACKs from the receiver are lost or late. | Usually harmless. If it persists, check that the receiver's pings reach the canvas. |
@@ -560,7 +623,7 @@ repeatedly been stopped after several minutes, when the server stopped
 painting that network's pixels for 30 to 60 minutes. The trigger is not
 known (see [section 11](#11-live-results)). Until it is, expect files above
 a few tens of kilobytes to need more than one run; resuming makes that
-cheap.
+cheap, and a second /64 with `--source` avoids the wait.
 
 **Guards.** On a day when most of the canvas is guarded, only part of it
 is usable, and the guard test picks that part. A region of 240 x 1080
@@ -612,18 +675,26 @@ Details are in the readme's
 | 10 kB, guarded canvas, right-hand strip, 50 px/s | Intact in 80 s, 125 bytes/s (91% of the maximum at that rate); no frames resent, with 2 and with 6 repairs. |
 | 10 kB, guarded canvas, automatic region | The guard test chose the same strip (8% bad, whole canvas 55%); intact, 125 bytes/s, no frames resent. |
 | 100 kB, automatic region, 50 px/s | Stopped twice by a blocked /64: after about 2.5 and 14 minutes. |
+| 100 kB with resuming, automatic region, 50 px/s | Intact after three runs. Run 1 sent 263 of 572 chunks before a block; run 2 resumed there and reached 530 before the next block; run 3, from a second /64 with `--source`, resumed at 530, sent the last 7,250 bytes, and the SHA-256 hash matched. |
 
 **What the damage is.** While pixels got through, nearly every wrong pixel
 had appeared and was then painted over; very few were lost on the way. On
 a guarded day, about half of any test pixels were painted back within
 seconds over most of the canvas, while some strips stayed almost free.
 
-**The blocked /64.** Four times, the server stopped painting pixels from
+**The blocked /64.** Six times, the server stopped painting pixels from
 the sending /64, while still answering its pings. The block covered every
-host in that /64 and ended after 30 to 60 minutes. Before each block, the
-/64 had sent about 25,000, 16,000, 22,000 and 41,700 pixels, over 5 to 43
-minutes, at 50 or 95 pixels per second. No single count or rate explains
-all four, so the trigger is not known. The site documents only the rate
+host in that /64 and ended after 5 to 60 minutes. Before each block, the
+/64 had sent about 25,000, 16,000, 22,000, 41,700, 19,000 and 19,000
+pixels, over 5 to 43 minutes, at 50 or 95 pixels per second. No single
+count or rate explains all six, so the trigger is not known; the last two,
+after about 6 minutes at 50 pixels per second each, came closest to a
+pattern.
+
+**Guards change.** In the third resume run, the guard test found a band
+with only 2% bad test pixels, yet 20 of the 69 frames sent there needed a
+resend, all with pixels painted over. A guard may start, or move, after
+the test; the test is a snapshot of a few seconds. The site documents only the rate
 limit. Its own statistics show how the heavy repainting on the canvas
 avoids per-/64 limits: on one day it counted about 38 million pixels from
 nearly 14 million different /64s, under 3 pixels per network.
@@ -649,7 +720,9 @@ Among other things, the tests check that:
 - a blocked sender stops with the right error within about 20 seconds;
 - an interrupted transfer resumes and sends only the missing chunks, and
   a changed file is sent in full;
-- an unknown key is refused, and an existing file is not overwritten.
+- an unknown key is refused, and an existing file is not overwritten;
+- `--source` binds the ping socket, or passes the address to fping, and
+  an interface name gives that interface's stable global address.
 
 The simulation runs on a simulated clock, so the whole suite takes a few
 seconds.

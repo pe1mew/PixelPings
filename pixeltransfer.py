@@ -1922,15 +1922,63 @@ def read_events(server: str, events: queue.Queue, stop: threading.Event) -> None
         stop.wait(RECONNECT_DELAY)
 
 
+## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
+## source: temporary, DAD failed, deprecated, tentative.
+UNUSABLE_ADDRESS_FLAGS = 0x01 | 0x08 | 0x20 | 0x40
+
+
+def interface_address(name: str, table: str | None = None) -> str:
+    """Return the global IPv6 address of a network interface (Linux).
+
+    @param name Interface name, such as `vlan30`.
+    @param table Contents of /proc/net/if_inet6; read from the system if None.
+    @return The first global address that is not temporary, deprecated or
+            tentative.
+    @throws ValueError If the interface has no such address.
+    """
+    if table is None:
+        try:
+            table = Path("/proc/net/if_inet6").read_text()
+        except OSError:
+            raise ValueError(f"cannot list the addresses of {name}; give an address "
+                             "instead") from None
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 6 or fields[5] != name:
+            continue
+        address, _, _, scope, flags, _ = fields
+        if int(scope, 16) == 0 and not int(flags, 16) & UNUSABLE_ADDRESS_FLAGS:
+            return str(ipaddress.IPv6Address(bytes.fromhex(address)))
+    raise ValueError(f"interface {name} has no usable global IPv6 address")
+
+
+def resolve_source(text: str, table: str | None = None) -> str:
+    """Turn `--source` into an IPv6 address: an address, or an interface name.
+
+    @param text An IPv6 address, or the name of an interface.
+    @param table Contents of /proc/net/if_inet6, for tests.
+    @return The source address.
+    @throws ValueError If neither works.
+    """
+    try:
+        return str(ipaddress.IPv6Address(text))
+    except ValueError:
+        return interface_address(text, table)
+
+
 class Pinger:
     """Send pixels as ICMPv6 echo requests (spec section 9.1)."""
 
-    def __init__(self, prefix: str, fping: str | None = None) -> None:
+    def __init__(self, prefix: str, fping: str | None = None,
+                 source: str | None = None) -> None:
         """Open an ICMPv6 socket, or fall back to fping.
 
         @param prefix First four groups of the server's /64 prefix.
         @param fping Path to fping, used if no ICMPv6 socket can be opened.
-        @throws OSError If neither a socket nor fping is available.
+        @param source IPv6 address to send from, or None to let the system
+               choose. Its /64 is the one the server counts.
+        @throws OSError If neither a socket nor fping is available, or the
+                source address cannot be used.
         """
         self.prefix = prefix  ##< Address prefix.
         self.fping = None  ##< fping path, if used.
@@ -1940,18 +1988,27 @@ class Pinger:
         self.ident = int.from_bytes(os.urandom(2), "big")  ##< Echo identifier.
         self.running: list[subprocess.Popen] = []  ##< fping processes.
         self.errors = 0  ##< Pings that could not be sent.
+        self.source = source  ##< Source address, or None.
+        origin = f" from {source}" if source else ""
         for kind, method in ((socket.SOCK_DGRAM, "ICMPv6 datagram socket"),
                              (socket.SOCK_RAW, "raw ICMPv6 socket")):
             try:
-                self.sock = socket.socket(socket.AF_INET6, kind, socket.IPPROTO_ICMPV6)
-                self.sock.setblocking(False)
-                self.method = method
-                return
+                sock = socket.socket(socket.AF_INET6, kind, socket.IPPROTO_ICMPV6)
             except (OSError, AttributeError):
                 continue
+            if source:
+                try:
+                    sock.bind((source, 0))
+                except OSError as exc:
+                    sock.close()
+                    raise OSError(f"cannot send from {source}: {exc.strerror or exc}") from exc
+            sock.setblocking(False)
+            self.sock = sock
+            self.method = method + origin
+            return
         if fping is None:
             raise OSError("cannot open an ICMPv6 socket and fping is not available")
-        self.fping, self.method = fping, "fping"
+        self.fping, self.method = fping, "fping" + origin
 
     def address(self, position: int, colour: bytes) -> str:
         """Return the ping address that paints a pixel."""
@@ -1980,7 +2037,8 @@ class Pinger:
         self.running = [process for process in self.running if process.poll() is None]
         self.running.append(subprocess.Popen(
             [self.fping, "--ipv6", "--quiet", "--count=1", "--interval=1",
-             "--timeout=100", *addresses],
+             "--timeout=100", *([f"--src={self.source}"] if self.source else []),
+             *addresses],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ))
 
@@ -2110,7 +2168,11 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     prefix = prefix or PIXELPINGS_PREFIX
 
     try:
-        pinger = Pinger(prefix, shutil.which(args.fping))
+        source = resolve_source(args.source) if args.source else None
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        pinger = Pinger(prefix, shutil.which(args.fping), source)
     except OSError as exc:
         parser.error(str(exc))
 
@@ -2180,6 +2242,10 @@ def main(argv: list[str] | None = None) -> int:
                          f"prefix (default: from the server, else {PIXELPINGS_PREFIX})")
         sub.add_argument("--fping", default="fping",
                          help="fping executable, used if no ICMPv6 socket can be opened")
+        sub.add_argument("--source", metavar="ADDRESS|INTERFACE",
+                         help="send pings from this IPv6 address, or from the global "
+                         "address of this interface; the server counts its /64 "
+                         "(default: chosen by the system)")
         sub.add_argument("--encrypt", action="store_true", help="use phase 2 (not implemented yet)")
         sub.add_argument("-v", "--verbose", action="store_true",
                          help="report every lost frame and why")

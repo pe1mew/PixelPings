@@ -388,7 +388,12 @@ the one the sender signed. A transfer that stops part-way resumes: the
 receiver keeps the `.part` file with a chunk map (`<name>.part.map`), and
 when the same file (same name, size and hash) is offered again, the sender
 sends only the missing chunks. Existing files are not replaced unless `listen`
-gets `--overwrite`.
+gets `--overwrite`. `--source ADDRESS` or `--source INTERFACE` chooses the
+address, and so the /64, that a party sends from; a host with several
+/64s, for example on separate VLANs, can then run both parties, or carry
+on from another /64 when one is blocked. The
+[guide](pixelTransferGuide.md#several-64s-on-one-host) shows how to set
+that up.
 
 Parts of the canvas may be guarded by repair loops that paint back every
 change at once; no frame survives there. So the sender first paints 384
@@ -477,7 +482,11 @@ minutes. The site's own statistics show why heavy repainters are not
 affected by per-/64 limits: on that day it counted about 38 million pixels
 from nearly 14 million different /64s, under 3 pixels per network. Since
 then, an interrupted transfer resumes where it stopped, so a large file
-can be sent in several runs.
+can be sent in several runs. A 100 kB file arrived intact that way in three
+runs: the first two were each stopped by a block after about 6 minutes
+(263, then 530 of 572 chunks), and the third, sent from a second /64 with
+`--source`, resumed at 530 chunks, sent the last 7,250 bytes, and the hash
+matched.
 
 ## Contributing
 

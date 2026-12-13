@@ -264,6 +264,57 @@ class FileTests(unittest.TestCase):
         self.assertEqual(pt.prefix_groups("2001:678:ed0:1225::/64"), "2001:678:ed0:1225")
 
 
+IF_INET6 = """\
+fe800000000000000000000000000001 06 40 20 80   vlan30
+20010db8000000300000000000000001 06 40 00 01   vlan30
+20010db8000000300000000000000002 06 40 00 20   vlan30
+20010db8000000300000000000000003 06 40 00 80   vlan30
+20010db8000000310000000000000003 07 40 00 80   vlan31
+"""
+
+
+class SourceTests(unittest.TestCase):
+    def test_address_is_taken_as_is(self) -> None:
+        self.assertEqual(pt.resolve_source("2001:DB8:0:30::7"), "2001:db8:0:30::7")
+
+    def test_interface_gives_its_stable_global_address(self) -> None:
+        # Skips the link-local, the temporary and the deprecated address.
+        self.assertEqual(pt.resolve_source("vlan30", IF_INET6), "2001:db8:0:30::3")
+        self.assertEqual(pt.resolve_source("vlan31", IF_INET6), "2001:db8:0:31::3")
+
+    def test_unknown_interface_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            pt.resolve_source("vlan99", IF_INET6)
+
+    def test_socket_is_bound_to_the_source(self) -> None:
+        from unittest import mock
+
+        fake = mock.MagicMock()
+        with mock.patch.object(pt.socket, "socket", return_value=fake):
+            pinger = pt.Pinger("2001:678:ed0:1225", source="2001:db8:0:30::3")
+        fake.bind.assert_called_once_with(("2001:db8:0:30::3", 0))
+        self.assertTrue(pinger.method.endswith("from 2001:db8:0:30::3"))
+
+    def test_unusable_source_is_an_error(self) -> None:
+        from unittest import mock
+
+        fake = mock.MagicMock()
+        fake.bind.side_effect = OSError(99, "Cannot assign requested address")
+        with mock.patch.object(pt.socket, "socket", return_value=fake):
+            with self.assertRaisesRegex(OSError, "cannot send from"):
+                pt.Pinger("2001:678:ed0:1225", source="2001:db8:0:30::9")
+        fake.close.assert_called_once()
+
+    def test_fping_gets_the_source(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(pt.socket, "socket", side_effect=OSError("no")):
+            pinger = pt.Pinger("2001:678:ed0:1225", "fping", "2001:db8:0:31::3")
+        with mock.patch.object(pt.subprocess, "Popen") as popen:
+            pinger.send([(0, bytes(3))])
+        self.assertIn("--src=2001:db8:0:31::3", popen.call_args[0][0])
+
+
 class SimulatedTransferTests(unittest.TestCase):
     def test_clean_transfer_of_several_files(self) -> None:
         rng = random.Random(1)
