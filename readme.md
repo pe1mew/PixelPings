@@ -33,6 +33,7 @@ that use it in other ways:
 | `test_send_image.py` | Unit tests for `send_image.py`. |
 | `test_keep_image.py` | Unit tests for `keep_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
+| `Doxyfile` | Doxygen settings for the code documentation ([below](#code-documentation)). |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
 
@@ -66,6 +67,45 @@ directory, or as `python3 send_image.py` with a specific Python, such as
 the one in your virtual environment.
 
 Run the tests with `python3 -m unittest`.
+
+## Code documentation
+
+Every script documents its files, functions, classes and constants in
+comments that doxygen reads. Doxygen turns them into HTML pages with the
+readme as the start page:
+
+```sh
+sudo apt install doxygen
+doxygen
+```
+
+Run `doxygen` in this directory. It writes the pages to `docs/html/`; open
+`docs/html/index.html` in a browser. The `docs/` directory is not part of
+the repository. Doxygen writes its warnings to `docs/doxygen-warnings.log`,
+which should stay empty: it lists everything that is not documented. The
+settings were tested with doxygen 1.17. An older version may not know
+every setting in `Doxyfile`, such as `MARKDOWN_ID_STYLE`, and then warns
+about the links between the documents.
+
+The pages show each script's processing flow, every function with its
+parameters and return value, the classes with their attributes, and the
+other documents (the specifications and the guide).
+
+When you change the code, document it in the same way:
+
+- Each file starts with `## @file NAME`, `## @brief ...` and, where
+  useful, `## @details ...`.
+- Each function and class has a docstring: one summary sentence, then
+  `@param` for every parameter, `@return` for a return value, and
+  `@throws` for errors the caller should expect.
+- A module constant has a `##` comment above it, or a `##<` comment after
+  it on the same line.
+- An attribute set in a method (`self.name = ...`) has a `##` comment on
+  the line above. Doxygen does not read a `##<` comment after an attribute
+  correctly.
+- Leave a blank line between a line that ends in a `##<` comment and a
+  following `##` comment. Without it, doxygen adds the second comment to
+  the first.
 
 ## How painting works
 
