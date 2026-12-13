@@ -29,6 +29,7 @@ that use it in other ways:
 | `pixeltransfer.py` | Transfer files between two parties over the canvas. |
 | `pixelMorse.md` | Specification of the Morse code signalling. |
 | `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phase 1 implemented). |
+| `pixelTransferGuide.md` | Guide to file transfer: how it works, setup, use, output, troubleshooting, results. |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
@@ -333,7 +334,10 @@ The Morse tools now default to the quietest pixel, (1489, 383).
 faster than Morse code and hard for others to read along?
 
 `pixeltransfer.py` implements phase 1 of the specification in
-[pixelTransfer.md](pixelTransfer.md). Each pixel carries 3 bytes in its
+[pixelTransfer.md](pixelTransfer.md). The
+[pixelTransfer guide](pixelTransferGuide.md) explains in full how it works,
+how to use it, how to read its output and what to do when something goes
+wrong; this section is a summary. Each pixel carries 3 bytes in its
 colour. 64 pixels form a frame with a CRC, and the frames' pixels are
 scattered over the canvas in a pseudo-random pattern that only the two
 parties can compute from a shared seed. The parties identify each other
@@ -460,12 +464,20 @@ almost free. There, 10 kB at 50 px/s arrived intact in 80 s, 125 bytes/s
 (91% of the maximum at that rate), with no frames resent, both with 2 and
 with 6 repairs per pixel. With the automatic choice, the sender's guard
 test found 55% bad test pixels over the whole canvas and 8% in that strip,
-chose the strip, and the transfer again needed no resends. A 100 kB
-transfer, which needs about 40,000 pixels, ran into the block again after
-about 2.5 minutes. Counting all pixels sent from the /64 before each of the
-three blocks gives about 25,000, 16,000 and 22,000, over 5 to 43 minutes,
-which suggests a limit on pixels per /64 over an hour or more rather than
-on the rate; 10 kB (about 4,500 pixels) is a practical size for now.
+chose the strip, and the transfer again needed no resends.
+
+Two 100 kB transfers with the automatic choice ran into the block again,
+after about 2.5 and 14 minutes; the second had sent more than 94 kB. The
+new check stopped the sender 20 s after its pixels stopped appearing, with
+an error that says why. Counting all pixels sent from the /64 before each
+of the four blocks gives about 25,000, 16,000, 22,000 and 41,700, over 5
+to 43 minutes, at 50 or 95 pixels per second: no single count or rate
+explains them, so the trigger is unknown. Each block lasted 30 to 60
+minutes. The site's own statistics show why heavy repainters are not
+affected by per-/64 limits: on that day it counted about 38 million pixels
+from nearly 14 million different /64s, under 3 pixels per network. Since
+then, an interrupted transfer resumes where it stopped, so a large file
+can be sent in several runs.
 
 ## Contributing
 

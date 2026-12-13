@@ -1,7 +1,10 @@
 # pixelTransfer: file transfer over the Pixelpings canvas
 
 **Status:** draft specification. Phase 1 is implemented in
-`pixeltransfer.py`; phase 2 is not.
+`pixeltransfer.py`, including the automatic region choice (section 11.4),
+the detection of a blocked /64 (section 9.4) and resuming (section 18);
+phase 2 is not. How to use the tool, and what its output means, is in the
+[pixelTransfer guide](pixelTransferGuide.md).
 
 This document specifies how two parties exchange files of any type over the
 Pixelpings canvas (https://pixelpings.ffmuc.net/). Data is coded in pixel
@@ -121,7 +124,7 @@ are files; the tool takes their paths as arguments (section 8).
 | NFR-4 | Resources: under 50 MB of memory, and under 10% of one CPU core at the server's current update rate. |
 | NFR-5 | Interoperability: two implementations of this document work together. The test vectors in section 22 are normative. |
 
-## 8. Command line (proposal)
+## 8. Command line
 
 ```sh
 ./pixeltransfer.py keygen keys/peer-a             # keys/peer-a and keys/peer-a.pub
@@ -146,9 +149,10 @@ are files; the tool takes their paths as arguments (section 8).
 | `--peer-key FILE` | The peer's public key. Required. |
 
 Common options: `--region X,Y,W,H` or `--region auto` (the default, section
-11.4), `--rate PX_PER_S` (at most 100, default
-95), `--server URL`. `listen --encrypt` refuses connections that do not use
-phase 2.
+11.4), `--rate PX_PER_S` (at most 100, default 95), `--repairs N` (section
+15), `-v`, `--server URL`, `--prefix`, `--fping PATH`; for `listen`, `--dir`
+and `--overwrite`. `listen --encrypt` refuses connections that do not use
+phase 2. The [guide](pixelTransferGuide.md#options) describes every option.
 
 ---
 
@@ -219,9 +223,10 @@ only add up to 100 ms of delay.
 ### 9.4 A blocked /64
 
 The server may ignore every ping from a /64 for a while: it still answers
-the pings, but paints nothing. This is not documented; in live tests it
-happened after about 15,000 to 25,000 pixels from one /64 and lasted up to
-an hour. Retransmissions cannot help, so a peer stops with a clear error
+the pings, but paints nothing. This is not documented. In live tests it
+happened four times, after 16,000 to 42,000 pixels from one /64 sent over 5
+to 43 minutes, and lasted 30 to 60 minutes; no single count or rate
+explains all four. Retransmissions cannot help, so a peer stops with a clear error
 when none of the pixels it watches (test pixels, reliable session frames
 and held frames) appeared for 20 s, while at least 300 of them were sent
 and the live feed showed other changes in the last 5 s. The initiator also
@@ -763,7 +768,9 @@ direction 1 the odd ones.
 3. **Live test:** two hosts, each sending from its own /64, transfer a
    1 kB and a 100 kB file in both directions, in phase 1 and in phase 2.
    First check with `send_image.py` that pings from both networks reach
-   the canvas. Record throughput, resent frames and repairs.
+   the canvas. Record throughput, resent frames and repairs. Done for
+   phase 1 in one direction; the results are in the readme and the guide.
+   The other direction and phase 2 are still to do.
 
 ## 24. Open points
 
@@ -775,11 +782,16 @@ direction 1 the odd ones.
 - **Token bucket details.** The exact refill behaviour of the rate limit is
   unknown. Measure whether 95 px/s gives zero drops, or whether the margin
   can be smaller.
-- **Activity in the region.** How much of the frame loss comes from other
-  users painting is unknown. Measure the share of damaged frames in a live
-  run, for the whole canvas and for a quiet region.
+- **Activity in the region.** Measured live: nearly all frame damage comes
+  from other users painting over pixels after they appeared, not from lost
+  pings. On a guarded day, about half of all pixels painted outside an
+  unguarded strip were painted back, so the region matters more than the
+  number of repairs (section 11.4).
+- **Trigger of a blocked /64.** The server's reason for ignoring a /64
+  (section 9.4) is unknown; the operators may be able to say.
 - **Server changes.** The 100 ms interval and the rate limits were measured
-  or read on 12 December 2026. `pixeltransfer.py` reads `/api/config` at
+  or read on 12 December 2026; on 13 December the global limit had risen
+  from 20,000 to 60,000 px/s. `pixeltransfer.py` reads `/api/config` at
   startup: it takes the address prefix from it, refuses a canvas of another
   size, and stays 5% below the server's rate limit. The update interval is
   not published there and is not checked.
