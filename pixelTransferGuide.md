@@ -676,25 +676,36 @@ Details are in the readme's
 | 10 kB, guarded canvas, automatic region | The guard test chose the same strip (8% bad, whole canvas 55%); intact, 125 bytes/s, no frames resent. |
 | 100 kB, automatic region, 50 px/s | Stopped twice by a blocked /64: after about 2.5 and 14 minutes. |
 | 100 kB with resuming, automatic region, 50 px/s | Intact after three runs. Run 1 sent 263 of 572 chunks before a block; run 2 resumed there and reached 530 before the next block; run 3, from a second /64 with `--source`, resumed at 530, sent the last 7,250 bytes, and the SHA-256 hash matched. |
+| 100 kB between two /64s on one host, automatic region, 50 px/s | Intact after three runs, both parties on one host, each with `--source` on its own /64. The sender's /64 was blocked twice, at 103 and at 324 of 572 chunks; each time the run resumed once it was clear again, 8 to 12 minutes later. The last run sent 248 chunks with only 4 resends, and the SHA-256 hash matched. |
 
 **What the damage is.** While pixels got through, nearly every wrong pixel
 had appeared and was then painted over; very few were lost on the way. On
 a guarded day, about half of any test pixels were painted back within
 seconds over most of the canvas, while some strips stayed almost free.
 
-**The blocked /64.** Six times, the server stopped painting pixels from
-the sending /64, while still answering its pings. The block covered every
-host in that /64 and ended after 5 to 60 minutes. Before each block, the
-/64 had sent about 25,000, 16,000, 22,000, 41,700, 19,000 and 19,000
-pixels, over 5 to 43 minutes, at 50 or 95 pixels per second. No single
-count or rate explains all six, so the trigger is not known; the last two,
-after about 6 minutes at 50 pixels per second each, came closest to a
-pattern.
+**The blocked /64.** Eight times, the server stopped painting pixels
+from the sending /64, while still answering its pings. The block covered
+every host in that /64 and ended after 5 to 60 minutes. Before each
+block, the /64 had sent about 25,000, 16,000, 22,000, 41,700, 19,000,
+19,000, 15,500 and 22,000 pixels, over 5 to 43 minutes, at 50 or 95
+pixels per second. No single count or rate explains all eight, so the
+trigger is not known; the last four, after 3 to 7 minutes of sending at
+50 pixels per second each, came closest to a pattern. The last two blocks
+were short, under 10 minutes.
+
+**A block covers one /64, not the connection.** With three /64s of the
+same connection on one host, a block of one of them left the other two
+working: right after it, test pixels from the blocked /64 did not appear
+(0 of 40), while those from the other two all did (40 of 40 each). So
+`--source` with another /64 of the same connection is a real way around
+a block.
 
 **Guards change.** In the third resume run, the guard test found a band
 with only 2% bad test pixels, yet 20 of the 69 frames sent there needed a
 resend, all with pixels painted over. A guard may start, or move, after
-the test; the test is a snapshot of a few seconds. The site documents only the rate
+the test; the test is a snapshot of a few seconds.
+
+**What the site documents.** The site documents only the rate
 limit. Its own statistics show how the heavy repainting on the canvas
 avoids per-/64 limits: on one day it counted about 38 million pixels from
 nearly 14 million different /64s, under 3 pixels per network.

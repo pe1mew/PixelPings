@@ -225,9 +225,10 @@ only add up to 100 ms of delay.
 
 The server may ignore every ping from a /64 for a while: it still answers
 the pings, but paints nothing. This is not documented. In live tests it
-happened six times, after 16,000 to 42,000 pixels from one /64 sent over 5
-to 43 minutes, and lasted 5 to 60 minutes; no single count or rate
-explains all six. Retransmissions cannot help, so a peer stops with a clear error
+happened eight times, after 15,000 to 42,000 pixels from one /64 sent over
+3 to 43 minutes, and lasted 5 to 60 minutes; no single count or rate
+explains all eight. It covers one /64: other /64s of the same connection
+kept working. Retransmissions cannot help, so a peer stops with a clear error
 when none of the pixels it watches (test pixels, reliable session frames
 and held frames) appeared for 20 s, while at least 300 of them were sent
 and the live feed showed other changes in the last 5 s. The initiator also

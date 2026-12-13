@@ -486,7 +486,11 @@ can be sent in several runs. A 100 kB file arrived intact that way in three
 runs: the first two were each stopped by a block after about 6 minutes
 (263, then 530 of 572 chunks), and the third, sent from a second /64 with
 `--source`, resumed at 530 chunks, sent the last 7,250 bytes, and the hash
-matched.
+matched. A second 100 kB file went between two /64s on one host, each party
+with `--source`: the sender's /64 was blocked twice and the transfer resumed
+each time it was clear again, 8 to 12 minutes later, until the hash matched.
+Right after a block, the other /64s of the same connection still painted
+every test pixel, so a block covers one /64, not the whole connection.
 
 ## Contributing
 
