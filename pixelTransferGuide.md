@@ -277,7 +277,9 @@ when none of the pixels it watches appeared for 20 seconds, while it sent
 at least 300 of them and the live feed showed other changes. The sender
 also stops at the guard test if none of its test pixels appeared. Run the
 same command later to resume, or right away from another /64 with
-`--source`.
+`--source`. Do not resume from the same /64 as soon as it is clear again:
+blocks of a /64 that keeps sending grow longer and come sooner
+([section 11](#11-live-results)). Let it rest for some hours.
 
 ### 2.11 Closing
 
@@ -636,7 +638,7 @@ download.
 | `Ignored a connection request without encryption (listening with --encrypt).` | The receiver requires encryption; the sender did not ask for it. | Add `--encrypt` to `send`, or start `listen` without it. |
 | `Error: the peer answered without encryption, which --encrypt requires` | The receiver answered in the clear. Only a receiver that does not support phase 2 does that, or someone tampering with the handshake. | Update the receiver's `pixeltransfer.py`. |
 | `Peer refused NAME: file exists.` | The receiver already has a file of that name. | Rename it, or start `listen` with `--overwrite`. |
-| `Error: none of the test pixels appeared on the canvas ...` or `Error: none of the last N pixels sent appeared ...` | The server ignores pings from your /64 ([section 2.10](#210-when-the-server-stops-painting-your-pixels)). | Wait: so far this lasted 5 to 60 minutes. Then run the same command again; the transfer resumes. With another /64, resume from there at once with `--source`. |
+| `Error: none of the test pixels appeared on the canvas ...` or `Error: none of the last N pixels sent appeared ...` | The server ignores pings from your /64 ([section 2.10](#210-when-the-server-stops-painting-your-pixels)). | Wait: a first block lasted 5 to 60 minutes. Then run the same command again; the transfer resumes. A /64 that is blocked again soon after a block is blocked sooner and for longer each time, so after a second block let it rest for some hours. With another /64, resume from there at once with `--source`. |
 | `cannot send from ADDRESS: ...` or `interface NAME has no usable global IPv6 address` | The `--source` address is not on this host, or the interface has no address in its /64 yet. | Check `ip -6 -br addr`; on a new VLAN, check that router advertisements arrive. |
 | Many lost frames with most pixels **painted over** | The region is guarded, or very busy. | Use the automatic region (the default). If it chose the whole canvas, try a strip or band with `--region` on both sides. |
 | Many lost frames with pixels **never appeared**, but not all | Ping loss on the way, or the rate limit. | Try a lower `--rate`. |
@@ -669,10 +671,12 @@ carries about 0.5 bytes per second; this method is about 500 times faster.
 
 **Blocked /64.** On the live server, long transfers from one /64 have
 repeatedly been stopped after several minutes, when the server stopped
-painting that network's pixels for 30 to 60 minutes. The trigger is not
-known (see [section 11](#11-live-results)). Until it is, expect files above
-a few tens of kilobytes to need more than one run; resuming makes that
-cheap, and a second /64 with `--source` avoids the wait.
+painting that network's pixels for 5 to 60 minutes. The trigger is not
+known (see [section 11](#11-live-results)), and a /64 that resumes soon
+after a block is blocked sooner and for longer each time. Until the
+trigger is known, expect files above a few tens of kilobytes to need more
+than one run, hours apart; resuming makes that cheap, and a second /64
+with `--source` avoids the wait.
 
 **Guards.** On a day when most of the canvas is guarded, only part of it
 is usable, and the guard test picks that part. A region of 240 x 1080
@@ -737,6 +741,7 @@ Details are in the readme's
 | 100 kB, automatic region, 50 px/s | Stopped twice by a blocked /64: after about 2.5 and 14 minutes. |
 | 100 kB with resuming, automatic region, 50 px/s | Intact after three runs. Run 1 sent 263 of 572 chunks before a block; run 2 resumed there and reached 530 before the next block; run 3, from a second /64 with `--source`, resumed at 530, sent the last 7,250 bytes, and the SHA-256 hash matched. |
 | 5 kB encrypted, two /64s on one host, automatic region, 50 px/s | Both sides reported an encrypted connection; intact in 41 s, 121 bytes/s (97% of the maximum at that rate, 30 chunks of 167 bytes), no frames resent. |
+| 100 kB encrypted, two /64s on one host, automatic region, 50 px/s | Not finished: paused at 158 of 599 chunks to let the sender's /64 rest. Run 1 got 139 chunks before a block; run 2 resumed there, encrypted, and was blocked after about a minute (see the escalating blocks below). |
 | 100 kB between two /64s on one host, automatic region, 50 px/s | Intact after three runs, both parties on one host, each with `--source` on its own /64. The sender's /64 was blocked twice, at 103 and at 324 of 572 chunks; each time the run resumed once it was clear again, 8 to 12 minutes later. The last run sent 248 chunks with only 4 resends, and the SHA-256 hash matched. |
 
 **What the damage is.** While pixels got through, nearly every wrong pixel
@@ -744,15 +749,33 @@ had appeared and was then painted over; very few were lost on the way. On
 a guarded day, about half of any test pixels were painted back within
 seconds over most of the canvas, while some strips stayed almost free.
 
-**The blocked /64.** Eight times, the server stopped painting pixels
-from the sending /64, while still answering its pings. The block covered
-every host in that /64 and ended after 5 to 60 minutes. Before each
-block, the /64 had sent about 25,000, 16,000, 22,000, 41,700, 19,000,
-19,000, 15,500 and 22,000 pixels, over 5 to 43 minutes, at 50 or 95
-pixels per second. No single count or rate explains all eight, so the
-trigger is not known; the last four, after 3 to 7 minutes of sending at
-50 pixels per second each, came closest to a pattern. The last two blocks
-were short, under 10 minutes.
+**The blocked /64.** Ten times, the server stopped painting pixels from
+the sending /64, while still answering its pings. The block covered every
+host in that /64. A first block of a /64 ended after 5 to 60 minutes.
+Before each block, the /64 had sent about 25,000, 16,000, 22,000, 41,700,
+19,000, 19,000, 15,500, 22,000, 15,000 and 3,500 pixels, over 1 to 43
+minutes, at 50 or 95 pixels per second. No single count or rate explains
+all ten, so the trigger is not known.
+
+**Blocks escalate.** One /64 was blocked four times in about 90 minutes,
+each time resuming as soon as it was clear again, at 50 pixels per
+second:
+
+| Block | Pixels sent since it was last clear | Sending time | Block lasted |
+|---|---|---|---|
+| 1 | about 15,500 | 12 min, with a pause | under 9 min |
+| 2 | about 22,000 | 7 min | under 12 min |
+| 3 | about 15,000 | 5 min | 21 to 31 min |
+| 4 | about 3,500 | 1 min | over 2 min, when it was left to rest |
+
+Each time, the /64 was blocked sooner, and stayed blocked longer. So the
+server seems to count over a longer period than a few minutes, perhaps an
+hour or more, and to punish a /64 that keeps coming back. During block 3,
+about 1,150 test pixels were also sent into the blocked /64 by mistake,
+which may have lengthened it. Pings from the blocked /64 to other hosts,
+and to the canvas server itself, were answered normally throughout, with
+the same round-trip times as from the other /64s: the block is the
+server's, not the network's.
 
 **A block covers one /64, not the connection.** With three /64s of the
 same connection on one host, a block of one of them left the other two

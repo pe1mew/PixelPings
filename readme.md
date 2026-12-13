@@ -31,6 +31,7 @@ that use it in other ways:
 | `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phases 1 and 2 implemented). |
 | `pixelTransferGuide.md` | Guide to file transfer: how it works, setup, use, output, troubleshooting, results. |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
+| `test_keep_image.py` | Unit tests for the source addresses of `keep_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
@@ -139,6 +140,24 @@ with Ctrl-C.
 The script prints a line only when something changes: when it repaints
 pixels, and once when the canvas matches the image again. While the image
 stays intact it is silent.
+
+The server limits each /64 to 100 pixels per second. On a host with more
+than one /64, `--source` chooses where the pings come from: an IPv6
+address, or an interface name whose global address is used (Linux). Repeat
+it, or separate values with commas, to spread the pings over several /64s:
+
+```sh
+python3 keep_image.py logo.png --x 100 --y 100 --source vlan30,vlan31 \
+    --canvas-url SNAPSHOT_URL
+```
+
+The batches of 500 pixels go to the sources in turn, with one `fping` per
+source running at the same time, so two /64s paint up to 200 pixels per
+second. Each repair pass starts with the next source, so a pixel lost
+because one /64 is blocked goes out through another one in a later pass.
+Without `--source`, the system chooses the address. The
+[pixelTransfer guide](pixelTransferGuide.md#several-64s-on-one-host)
+describes how to give one host several /64s.
 
 ## Experiment 1: measuring the server
 
@@ -495,6 +514,10 @@ with `--source`: the sender's /64 was blocked twice and the transfer resumed
 each time it was clear again, 8 to 12 minutes later, until the hash matched.
 Right after a block, the other /64s of the same connection still painted
 every test pixel, so a block covers one /64, not the whole connection.
+Blocks also escalate: a /64 that resumed as soon as each block ended was
+blocked four times in about 90 minutes, after about 15,500, 22,000,
+15,000 and then only 3,500 pixels, while the blocks grew from under 9 to
+about 30 minutes. A blocked /64 should rest for hours, not minutes.
 Phase 2 was then checked live with a 5 kB file between the same two /64s:
 both sides reported an encrypted connection, and the file arrived intact
 in 41 s at 121 bytes/s, 97% of the maximum at 50 px/s, without a single

@@ -29,6 +29,9 @@
 ##    `send_addresses()` starts `fping` with IPv6 mode, one ping per address,
 ##    a 10 ms interval, and a 100 ms timeout. The progress bar is updated after
 ##    each chunk and reports submitted addresses, not successful replies.
+##    With several `--source` addresses, the chunks are spread over them in
+##    turn, and one `fping` per source runs at the same time: each source's
+##    /64 has its own rate limit of 100 pings per second.
 ## 6. The script prints the total submitted count. Batches that `fping` marks
 ##    unreachable are summarized as a warning; other nonzero exit statuses
 ##    and input or process errors are reported as command-line errors.
@@ -39,7 +42,9 @@
 ##    `wrong_pixel_addresses()` compares the image's rectangle in the snapshot
 ##    against the resized image, and every visible pixel whose color differs
 ##    by more than `--tolerance` on any channel is submitted again. A failed
-##    snapshot download is reported and retried on the next pass.
+##    snapshot download is reported and retried on the next pass. Each pass
+##    starts with the next source, so a pixel whose ping a blocked /64 lost
+##    goes out through another source in a later pass.
 ##
 ## @par Pixel address encoding
 ## Addresses use the fixed `PREFIX`, followed by the decimal canvas `x` and
@@ -49,6 +54,7 @@
 """Paint an image on the Pixelpings IPv6 canvas and keep it there."""
 
 import argparse
+import ipaddress
 import math
 import random
 import shutil
@@ -56,7 +62,8 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 
@@ -69,6 +76,56 @@ BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
 PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
 FETCH_TIMEOUT_S = 15  ##< Canvas snapshot download timeout, in seconds.
+## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
+## source: temporary, DAD failed, deprecated, tentative.
+UNUSABLE_ADDRESS_FLAGS = 0x01 | 0x08 | 0x20 | 0x40
+
+
+def interface_address(name: str, table: str | None = None) -> str:
+    """Return the global IPv6 address of a network interface (Linux).
+
+    @param name Interface name, such as `vlan30`.
+    @param table Contents of /proc/net/if_inet6; read from the system if None.
+    @return The first global address that is not temporary, deprecated or
+            tentative.
+    @throws ValueError If the interface has no such address.
+    """
+    if table is None:
+        try:
+            table = Path("/proc/net/if_inet6").read_text()
+        except OSError:
+            raise ValueError(f"cannot list the addresses of {name}; give an address "
+                             "instead") from None
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 6 or fields[5] != name:
+            continue
+        address, _, _, scope, flags, _ = fields
+        if int(scope, 16) == 0 and not int(flags, 16) & UNUSABLE_ADDRESS_FLAGS:
+            return str(ipaddress.IPv6Address(bytes.fromhex(address)))
+    raise ValueError(f"interface {name} has no usable global IPv6 address")
+
+
+def resolve_sources(values: Iterable[str], table: str | None = None) -> list[str]:
+    """Turn `--source` values into IPv6 source addresses.
+
+    @param values Each an IPv6 address, an interface name, or several of
+           those separated by commas.
+    @param table Contents of /proc/net/if_inet6, for tests.
+    @return The addresses, without duplicates, in the order given.
+    @throws ValueError If a value is neither an address nor an interface
+            with a usable address.
+    """
+    sources: list[str] = []
+    for value in values:
+        for text in filter(None, (part.strip() for part in value.split(","))):
+            try:
+                address = str(ipaddress.IPv6Address(text))
+            except ValueError:
+                address = interface_address(text, table)
+            if address not in sources:
+                sources.append(address)
+    return sources
 
 
 def pixel_address(x: int, y: int, rgb: tuple[int, int, int]) -> str:
@@ -288,6 +345,7 @@ def repair_loop(
     interval: float,
     tolerance: int,
     fuzz: bool,
+    sources: Sequence[str | None] = (None,),
 ) -> None:
     """Repeatedly compare the canvas with the image and re-send wrong pixels.
 
@@ -302,10 +360,13 @@ def repair_loop(
     @param interval Seconds to wait before each canvas read.
     @param tolerance Largest per-channel difference still treated as correct.
     @param fuzz Send the repairs of each pass in random order.
+    @param sources Source addresses to spread the pings over; None lets the
+           system choose.
     @throws OSError If the fping process cannot be started.
     @throws RuntimeError If fping exits with an unexpected status.
     """
     was_clean = False
+    passes = 0
     while True:
         time.sleep(interval)
         try:
@@ -324,7 +385,9 @@ def repair_loop(
         if fuzz:
             random.shuffle(addresses)
         print(f"[{stamp}] {len(addresses)} wrong pixel(s); re-sending.")
-        send_addresses(addresses, fping, total_pixels=len(addresses))
+        passes += 1
+        send_addresses(addresses, fping, total_pixels=len(addresses),
+                       sources=sources, first=passes)
 
 
 def visible_pixel_count(image: Image.Image) -> int:
@@ -376,12 +439,22 @@ def send_addresses(
     addresses: Iterable[str],
     fping: str,
     total_pixels: int | None = None,
+    sources: Sequence[str | None] = (None,),
+    first: int = 0,
 ) -> tuple[int, int]:
     """Submit pixel addresses to fping in batches.
+
+    Batches go to the sources in turn. With more than one source, one fping
+    per source runs at the same time, so each source's /64 sends at its own
+    rate limit.
 
     @param addresses Iterable of encoded Pixelpings IPv6 addresses.
     @param fping Path to the fping executable.
     @param total_pixels Optional total used to display a progress bar.
+    @param sources Source addresses (`fping --src`); None lets the system
+           choose.
+    @param first Index of the source that gets the first batch; it is taken
+           modulo the number of sources.
     @return A pair containing the number submitted and the number of batches
             fping marked unreachable.
     @throws OSError If the fping process cannot be started.
@@ -397,27 +470,45 @@ def send_addresses(
         f"--interval={PING_INTERVAL_MS}",
         f"--timeout={PING_TIMEOUT_MS}",
     ]
+    sources = list(sources) or [None]
+    shift = first % len(sources)
+    sources = sources[shift:] + sources[:shift]
+
+    def run(batch: list[str], source: str | None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            command + ([f"--src={source}"] if source else []),
+            input="\n".join(batch) + "\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def rounds() -> Iterator[list[list[str]]]:
+        group: list[list[str]] = []
+        for batch in batches(addresses):
+            group.append(batch)
+            if len(group) == len(sources):
+                yield group
+                group = []
+        if group:
+            yield group
 
     progress_started = False
     try:
-        for batch in batches(addresses):
-            result = subprocess.run(
-                command,
-                input="\n".join(batch) + "\n",
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            sent += len(batch)
-            if total_pixels is not None:
-                write_progress(sent, total_pixels)
-                progress_started = True
-            if result.returncode == 1:
-                unreachable_batches += 1
-            elif result.returncode != 0:
-                detail = result.stderr.strip() or result.stdout.strip()
-                message = detail or f"fping exited with status {result.returncode}"
-                raise RuntimeError(message)
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            for group in rounds():
+                results = list(pool.map(run, group, sources))
+                for batch, result in zip(group, results):
+                    sent += len(batch)
+                    if result.returncode == 1:
+                        unreachable_batches += 1
+                    elif result.returncode != 0:
+                        detail = result.stderr.strip() or result.stdout.strip()
+                        message = detail or f"fping exited with status {result.returncode}"
+                        raise RuntimeError(message)
+                if total_pixels is not None:
+                    write_progress(sent, total_pixels)
+                    progress_started = True
     finally:
         if progress_started and total_pixels is not None and sent < total_pixels:
             sys.stderr.write("\n")
@@ -465,6 +556,16 @@ def main(argv: list[str] | None = None) -> int:
         help="path to fping executable (default: fping)",
     )
     parser.add_argument(
+        "--source",
+        action="append",
+        default=[],
+        metavar="ADDRESS|INTERFACE",
+        help="send pings from this IPv6 address, or from the global address of "
+        "this interface (Linux); repeat it, or separate values with commas, to "
+        "spread the pings over several /64s, each with its own rate limit "
+        "(default: chosen by the system)",
+    )
+    parser.add_argument(
         "--canvas-url",
         metavar="URL",
         help="URL of a full-canvas snapshot image; when given, keep reading "
@@ -494,6 +595,12 @@ def main(argv: list[str] | None = None) -> int:
     fping = shutil.which(args.fping)
     if fping is None:
         parser.error(f"cannot find fping executable: {args.fping}")
+    try:
+        sources: list[str | None] = resolve_sources(args.source) or [None]
+    except ValueError as exc:
+        parser.error(str(exc))
+    if sources != [None]:
+        print(f"Sending from {len(sources)} source(s): {', '.join(sources)}.")
 
     try:
         with Image.open(args.image) as source:
@@ -539,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
             addresses,
             fping,
             total_pixels=total_pixels,
+            sources=sources,
         )
     except OSError as exc:
         parser.error(f"could not run fping: {exc}")
@@ -568,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.interval,
                 args.tolerance,
                 args.fuzz,
+                sources,
             )
         except KeyboardInterrupt:
             print("\nStopped watching.", file=sys.stderr)
