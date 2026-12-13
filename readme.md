@@ -128,36 +128,131 @@ To resize to 200x200 and send pixels in random order, add `--width 200
 `fping` may report targets as unreachable if no echo reply arrives within
 its 100 ms timeout, even though the requests were submitted.
 
-### Keeping an image on the canvas
+## Keeping an image on the canvas
 
-Other people paint over your image. `keep_image.py` takes the same options
-as `send_image.py`. With `--canvas-url` it does not stop after sending:
-every `--interval` seconds (default 5) it downloads a snapshot of the whole
-canvas, compares it with the image and sends again every pixel that differs.
-Raise `--tolerance` if the snapshot is a lossy format such as JPEG. Stop it
-with Ctrl-C.
-
-The script prints a line only when something changes: when it repaints
-pixels, and once when the canvas matches the image again. While the image
-stays intact it is silent.
-
-The server limits each /64 to 100 pixels per second. On a host with more
-than one /64, `--source` chooses where the pings come from: an IPv6
-address, or an interface name whose global address is used (Linux). Repeat
-it, or separate values with commas, to spread the pings over several /64s:
+Other people paint over your image. `keep_image.py` paints an image like
+`send_image.py`, and with `--canvas-url` it then keeps it in place: it
+reads the canvas again and again, and repaints every pixel that differs
+from the image, until you stop it with Ctrl-C.
 
 ```sh
-python3 keep_image.py logo.png --x 100 --y 100 --source vlan30,vlan31 \
+# paint once, like send_image.py
+./keep_image.py logo.png --x 100 --y 100
+
+# paint, then keep repairing every 5 seconds
+./keep_image.py logo.png --x 100 --y 100 --canvas-url SNAPSHOT_URL
+
+# the same, with the pings spread over two /64s
+./keep_image.py logo.png --x 100 --y 100 --source vlan30,vlan31 \
     --canvas-url SNAPSHOT_URL
 ```
 
-The batches of 500 pixels go to the sources in turn, with one `fping` per
-source running at the same time, so two /64s paint up to 200 pixels per
-second. Each repair pass starts with the next source, so a pixel lost
-because one /64 is blocked goes out through another one in a later pass.
-Without `--source`, the system chooses the address. The
-[pixelTransfer guide](pixelTransferGuide.md#several-64s-on-one-host)
-describes how to give one host several /64s.
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `IMAGE` | required | Image file, in any format Pillow reads. |
+| `--x X`, `--y Y` | required | Canvas position of the image's top-left corner. |
+| `--width W`, `--height H` | image size | Output size; an image that does not fit is scaled down, with a warning. |
+| `--scale PERCENT` | 100 | Scales the width and height above. |
+| `--fuzz` | off | Send pixels, and each pass's repairs, in random order instead of row by row. |
+| `--source ADDRESS\|INTERFACE` | chosen by the system | Send the pings from this IPv6 address, or from the stable global address of this interface (Linux). Repeat it, or separate values with commas, to spread the pings over several /64s ([below](#sending-from-several-64s)). |
+| `--canvas-url URL` | none | URL of a snapshot image of the whole canvas. Without it, the script paints once and stops. |
+| `--interval SECONDS` | 5 | Time between two reads of the snapshot. |
+| `--tolerance LEVELS` | 0 | Largest difference per colour channel (0 to 255) still counted as correct. Raise it for a lossy snapshot such as a JPEG. |
+| `--fping PATH` | `fping` | The fping executable. |
+
+Size, scale, transparency and the pixel addresses work as in
+`send_image.py` ([above](#sending-an-image)): fully transparent pixels are
+not painted, and are not repaired either.
+
+### The canvas snapshot
+
+The repair loop compares the image with a snapshot of the whole canvas,
+which it downloads from `--canvas-url` before each pass. The snapshot must
+be an image of exactly 1920 x 1080 pixels; any format Pillow reads will do.
+
+The Pixelpings server publishes no such image. Its viewers get the canvas
+as the first event of the live feed `/api/events` (a PNG in a `snapshot`
+event), followed by the changes. `--canvas-url` therefore needs a URL from
+another source that serves the current canvas as an image file. A failed
+download is reported, and the pass is skipped; the next one tries again.
+
+### How the repair loop works
+
+1. The script paints the whole image once, in batches of up to 500 pixels,
+   each sent by one `fping` run at 100 pings per second.
+2. It waits `--interval` seconds, then downloads the snapshot.
+3. It compares the image's rectangle in the snapshot with the image, and
+   collects every visible pixel whose colour differs by more than
+   `--tolerance` on any channel.
+4. It sends those pixels again, in batches as in step 1, and goes back to
+   step 2.
+
+A pass that finds nothing to repair sends nothing. So while the image is
+intact, the script costs only the snapshot downloads.
+
+### Sending from several /64s
+
+The server limits each /64 to 100 pixels per second, with a burst of 500,
+and may ignore a /64 for a while after heavy sending (see the
+[pixelTransfer guide](pixelTransferGuide.md#11-live-results)). On a host
+with more than one /64, `--source` chooses where the pings come from. These
+forms are equivalent, and may be mixed:
+
+```sh
+--source vlan30,vlan31
+--source vlan30 --source vlan31
+--source 2001:db8:0:30::5,vlan31
+```
+
+- **An interface name** stands for that interface's stable global address:
+  not a temporary, deprecated or tentative one. It is looked up once, at
+  startup; restart the script after the network prefix changes.
+- **An address** must be on this host, or `fping` refuses it.
+- **The batches go to the sources in turn**, and one `fping` per source runs
+  at the same time. Two /64s therefore paint up to 200 pixels per second,
+  and the first 500 pixels of each /64 go out at once. In a live test, two
+  /64s painted a 1,000-pixel image in 5.6 s, and all 1,000 pixels appeared.
+- **Each repair pass starts with the next source.** A pixel whose ping one
+  /64 lost, because it was blocked for example, goes out through another
+  /64 in a later pass.
+
+Without `--source`, the system chooses the address, which is usually the
+one of the default route. On a host whose main network is shared with other
+devices, leave that network's /64 out, so that a block of a /64 cannot hit
+them. The [pixelTransfer guide](pixelTransferGuide.md#several-64s-on-one-host)
+shows how to give one host several /64s with VLANs and source routing.
+
+### Output
+
+| Message | Meaning |
+|---|---|
+| `Sending from 2 source(s): ADDRESS, ADDRESS.` | The addresses `--source` resolved to. |
+| `Progress: [####------] ...` | Pixels submitted so far; not replies received. |
+| `Submitted N pixel pings to Pixelpings.` | The first painting is done. |
+| `fping marked one or more targets unreachable in N batch(es) ...` | Some replies took longer than fping's 100 ms timeout. Usually harmless: the pings were sent. |
+| `Watching URL every N s; press Ctrl-C to stop.` | The repair loop has started. |
+| `[12:00:05] N wrong pixel(s); re-sending.` | A pass found pixels to repair. |
+| `[12:00:10] Canvas matches the image; watching.` | Printed once each time the image is intact again; then the script is silent. |
+| `Warning: could not read canvas: ...` | The snapshot download failed; the pass is skipped. |
+| `Stopped watching.` | Stopped with Ctrl-C. |
+
+### Troubleshooting
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `cannot find fping executable: fping` | fping is not installed. | `sudo apt install fping`, or give its path with `--fping`. |
+| `fping: cannot bind source address : Cannot assign requested address` | A `--source` address is not on this host. | Check the addresses with `ip -6 -br addr`. |
+| `interface NAME has no usable global IPv6 address` | The interface has no address in its /64, or is not there. | Check the interface; on a new VLAN, check that router advertisements arrive. |
+| `canvas snapshot is WxH, expected 1920x1080` | The URL serves a part of the canvas, or a scaled copy. | Use a URL that serves the whole canvas at full size. |
+| Pings are submitted, but no pixel changes | The server ignores the /64 for a while, though it still answers the pings. | Add another /64 with `--source`, and let the blocked one rest for some hours. |
+| The same pixels are repaired in every pass | Someone else keeps that area, or the snapshot is lossy. | Raise `--tolerance` for a JPEG snapshot; otherwise move the image to a quieter place. |
+
+Repair loops work against each other: two scripts that keep different
+images in the same place repaint each other's pixels forever, and both use
+up their rate limit. [Experiment 3](#experiment-3-canvas-activity-heatmap)
+shows where the canvas is quiet.
 
 ## Experiment 1: measuring the server
 

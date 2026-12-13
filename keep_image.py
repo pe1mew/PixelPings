@@ -9,8 +9,9 @@
 ##
 ## @par Processing flow
 ## 1. `main()` parses the image path, required top-left coordinates, optional
-##    output dimensions and scale, and the optional random-order flag. It also
-##    resolves the configured `fping` executable before processing the image.
+##    output dimensions and scale, the optional random-order flag, and the
+##    optional `--source` addresses or interfaces. It resolves the configured
+##    `fping` executable and the source addresses before processing the image.
 ## 2. The image is opened with Pillow. An omitted width or height uses that
 ##    source dimension; the selected dimensions are multiplied by `--scale`
 ##    (a percentage, defaulting to 100). If the result does not fit in the
