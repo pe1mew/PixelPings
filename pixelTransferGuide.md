@@ -14,9 +14,9 @@ protocol, with every field and constant, is in the specification,
 [Experiment 4](readme.md#experiment-4-file-transfer-over-the-canvas)
 summarises it.
 
-**Status:** phase 1 is implemented: the parties identify each other with
-keys, but the data is sent in the clear. Phase 2, with encryption, is
-specified but not implemented.
+**Status:** both phases are implemented. In phase 1, the default, the
+parties identify each other with keys and the data is sent in the clear.
+Phase 2 (`--encrypt`) also encrypts and authenticates every frame.
 
 ## Contents
 
@@ -50,12 +50,17 @@ specified but not implemented.
   reads, and the sender sends lost frames again.
 - **The file arrives intact or not at all**: the receiver checks the
   SHA-256 hash that the sender signed before it renames the file.
+- **With `--encrypt`, the content is secret**: the handshake agrees fresh
+  keys, every frame is encrypted with ChaCha20-Poly1305, and even someone
+  with the seed cannot tell where the data pixels are
+  ([section 2.12](#212-encryption-phase-2)).
 - **Interrupted transfers resume**, sending only what is missing.
 - **A host with several /64s** can choose which one to send from
   (`--source`), so one machine can run both parties, or carry on from
   another /64 when one is blocked.
 - **The speed** is at most about 260 bytes per second at the default rate
-  of 95 pixels per second: 10 kB in under a minute, 100 kB in about seven.
+  of 95 pixels per second (248 when encrypted): 10 kB in under a minute,
+  100 kB in about seven.
 
 ## 2. How it works
 
@@ -282,6 +287,35 @@ CLOSE, so that it can still acknowledge a CLOSE that was sent again. If
 nothing valid arrives from the peer for 60 s, a peer gives up: the
 receiver without an error if no file was in progress.
 
+### 2.12 Encryption (phase 2)
+
+With `--encrypt`, the sender asks for an encrypted connection, and
+refuses to continue without one. A receiver started with `--encrypt`
+accepts only encrypted connections; without it, it accepts both kinds.
+
+- **Fresh keys for each connection.** HELLO and HELLO-REPLY each carry a
+  one-time X25519 public key. Both parties combine them into a shared
+  secret, as SSH does, and derive three keys from it and the handshake
+  hash: one for each direction's frames, and one for the positions of the
+  session pixels. The one-time keys are then dropped, so a recording of
+  the canvas cannot be decrypted later, even with both private keys
+  (forward secrecy).
+- **The signatures cover the one-time keys,** so nobody can slip in their
+  own key. A reply without encryption to an encrypted request is refused,
+  so an attacker cannot quietly downgrade the connection.
+- **Every frame is encrypted and authenticated** with ChaCha20-Poly1305.
+  The whole frame is ciphertext and the pixels look like random colours.
+  The 16-byte tag replaces the CRC-32 and the frame index in the header,
+  so a frame carries 167 file bytes instead of 175. A damaged or forged
+  frame fails the tag and is ignored, like a frame with a wrong CRC.
+- **The seed protects only the handshake.** The session pixels' positions
+  come from the shared secret, so someone with the seed can find the
+  handshake, but not the data pixels.
+
+The handshake frames themselves (HELLO, HELLO-REPLY, AUTH) stay in the
+clear; they hold only public keys, nonces and signatures. READY is the
+first encrypted frame, and proves that both sides derived the same keys.
+
 ## 3. What you need
 
 - **Two parties in different /64 networks**, both with IPv6. The rate
@@ -425,7 +459,14 @@ The receiver starts first and waits; the sender then connects:
 # peer A: send two files
 ./pixeltransfer.py send --seed-file keys/seed --key keys/peer-a \
     --peer-key keys/peer-b.pub report.pdf photo.jpg
+
+# peer A: send a file encrypted (phase 2)
+./pixeltransfer.py send --seed-file keys/seed --key keys/peer-a \
+    --peer-key keys/peer-b.pub --encrypt secret.tar
 ```
+
+Add `--encrypt` to `listen` as well to make the receiver refuse
+unencrypted connections.
 
 The receiver may also start later: the sender's HELLO stays on the canvas,
 and the sender waits up to 120 s for an answer. Either side can be
@@ -453,7 +494,7 @@ receives. To send the other way, swap the commands and the keys.
 | `--source ADDRESS` or `INTERFACE` | chosen by the system | Send pings from this IPv6 address, or from the stable global address of this interface (Linux). The server counts this address's /64. |
 | `--dir DIR` | `.` | `listen` only: where received files go. |
 | `--overwrite` | off | `listen` only: replace existing files instead of refusing them. |
-| `--encrypt` | off | Phase 2; not implemented yet, so it stops with an error. |
+| `--encrypt` | off | Phase 2. `send`: encrypt the connection, and stop if the receiver does not. `listen`: accept only encrypted connections; without it, both kinds are accepted. |
 
 Other commands:
 
@@ -483,7 +524,7 @@ The states are `probe` (guard test), `hello`, `auth`, `listen`,
 A normal run of the sender, with `-v`:
 
 ```
-08:31:15 Own key SHA256:Wm4d..., peer SHA256:Hc7p...; sending with ICMPv6 datagram socket at 50 px/s, 2 repairs per pixel.
+08:31:15 Own key SHA256:Wm4d..., peer SHA256:Hc7p...; sending with ICMPv6 datagram socket at 50 px/s, 2 repairs per pixel; not encrypted.
 08:31:15 Waiting for the peer.
 08:31:16 Connected to the live feed.
 08:31:16 Testing 384 pixels for guarded areas.
@@ -494,13 +535,17 @@ A normal run of the sender, with `-v`:
 08:31:25    83  91   0  75  75   8  75  25
 08:31:25   100 100   0  16  25 100  83   0
 08:31:29 Peer SHA256:Hc7p... answered; authenticating.
-08:31:31 Connected to SHA256:Hc7p....
+08:31:31 Connected to SHA256:Hc7p... (not encrypted).
 08:31:31 Offering test.bin (10000 bytes, 58 chunks).
 08:31:35 Sending test.bin.
 08:32:55 Sent test.bin: 10000 bytes in 80 s (125 bytes/s).
 08:32:58 Summary: 64 frames sent, 0 resent; 4642 pixels sent, 162 of them repairs; 39 frames received.
 08:32:58 Own pixels appeared after 55 ms (median), 57 ms (90%), 658 ms (slowest); 3968 measured.
 ```
+
+With `--encrypt`, the first line ends in `encryption required`, and
+`Connected to ...` says `(encrypted)`. Check that word when encryption
+matters: both sides log it.
 
 The guard map is laid out like the canvas: the top row is the top of the
 canvas, the left column its left edge. Here the right-hand column was
@@ -574,7 +619,7 @@ transfer is not affected. These are common on a busy day.
 | `keys/seed` | both | Seed from `seedgen`; readable only by its owner. |
 | `DIR/<name>` | receiver | A received file, only after its hash matched. |
 | `DIR/<name>.part` | receiver | A file being received, or an incomplete one kept for resuming. |
-| `DIR/<name>.part.map` | receiver | Which chunks of the `.part` file are present; deleted when the file is complete. |
+| `DIR/<name>.part.map` | receiver | Which chunks of the `.part` file are present; deleted when the file is complete. An incomplete file can be resumed in the other phase: the chunk size differs, and the map is converted. |
 
 Delete a `.part` file and its `.part.map` to throw away an incomplete
 download.
@@ -588,6 +633,8 @@ download.
 | `cannot open an ICMPv6 socket and fping is not available` | No way to send pings. | Allow ping sockets with `ping_group_range` ([section 3](#3-what-you-need)), run as root, or install `fping`. |
 | Sender stays at `Waiting for the peer.`, then `no connection within the handshake timeout` | The receiver did not see the HELLO, or did not accept it. | Start the receiver; check that both use the same seed file; with a fixed `--region`, the same region on both sides; check the receiver's log for `Refused ...`. |
 | `Refused reply from unknown key SHA256:...` or `Refused authentication from unknown key ...` | The other party uses a key that is not in your peer key file. | Check the `--peer-key` files and compare fingerprints. |
+| `Ignored a connection request without encryption (listening with --encrypt).` | The receiver requires encryption; the sender did not ask for it. | Add `--encrypt` to `send`, or start `listen` without it. |
+| `Error: the peer answered without encryption, which --encrypt requires` | The receiver answered in the clear. Only a receiver that does not support phase 2 does that, or someone tampering with the handshake. | Update the receiver's `pixeltransfer.py`. |
 | `Peer refused NAME: file exists.` | The receiver already has a file of that name. | Rename it, or start `listen` with `--overwrite`. |
 | `Error: none of the test pixels appeared on the canvas ...` or `Error: none of the last N pixels sent appeared ...` | The server ignores pings from your /64 ([section 2.10](#210-when-the-server-stops-painting-your-pixels)). | Wait: so far this lasted 5 to 60 minutes. Then run the same command again; the transfer resumes. With another /64, resume from there at once with `--source`. |
 | `cannot send from ADDRESS: ...` or `interface NAME has no usable global IPv6 address` | The `--source` address is not on this host, or the interface has no address in its /64 yet. | Check `ip -6 -br addr`; on a new VLAN, check that router advertisements arrive. |
@@ -610,7 +657,9 @@ second**, before any losses:
 | 100 kB | 6.4 min | 12 min |
 | 1 MB | 64 min | 2 hours |
 
-The handshake and guard test add about 15 to 20 seconds. Resent frames,
+Encrypted, a frame carries 167 file bytes, about **248 bytes per
+second**: 5% slower. The handshake and guard test add about 15 to 20
+seconds. Resent frames,
 repairs and the receiver's ACKs take their share too; live, 90% of the
 theoretical speed has been reached on an unguarded region.
 
@@ -632,26 +681,37 @@ overlap, so a narrow strip costs no speed.
 
 ## 10. Security and privacy
 
-**What phase 1 protects:**
+**What both phases protect:**
 
 - **Who you talk to.** Both parties prove possession of their private key
   in a signed handshake, and accept only the key in their peer key file.
   Someone with the seed but without a key cannot connect.
-- **The file's integrity.** The sender signs the file's name, size and
-  SHA-256 hash; the receiver only keeps a file whose hash matches.
+- **The file's integrity.** The receiver only keeps a file whose SHA-256
+  hash matches the one in the offer. In phase 1 the sender signs the offer;
+  in phase 2 every frame, the offer included, is authenticated.
 - **Casual observation.** Without the seed, the pixels look like noise
   among other painting, in a pattern that changes with every connection.
 
-**What phase 1 does not protect:**
+**What phase 1 does not protect, and phase 2 does:**
 
-- **The content.** The data is not encrypted. Anyone with the seed, and
-  anyone who records the canvas and later obtains the seed, can read the
-  frames. Phase 2 encrypts everything; it is not implemented yet.
+- **The content.** In phase 1 the data is not encrypted: anyone with the
+  seed, and anyone who records the canvas and later obtains the seed, can
+  read the frames. In phase 2 every frame is encrypted with keys that exist
+  only during the connection, and the data pixels cannot be found with the
+  seed.
+- **Integrity of individual frames.** In phase 1 a CRC-32 protects against
+  damage, not against forgery; the signed hash catches a changed file at
+  the end. In phase 2 a forged frame is rejected at once.
+
+**What neither phase protects:**
+
 - **That a transfer happens.** A careful observer can notice about 95
   random pixels a second appearing from one network and kept in place.
   The server itself sees which /64 pings which address.
-- **Integrity of individual frames.** A CRC-32 protects against damage,
-  not against forgery. The signed hash catches a changed file at the end.
+- **The size and timing** of a transfer, and with the seed, who connects
+  to whom: the handshake holds the public keys.
+- **Against jamming.** Anyone can paint over the pixels; that slows or
+  stops a transfer, but cannot change a file unnoticed.
 
 Keep the seed secret, as you would a shared password, and keep each
 private key on its own machine.
@@ -676,6 +736,7 @@ Details are in the readme's
 | 10 kB, guarded canvas, automatic region | The guard test chose the same strip (8% bad, whole canvas 55%); intact, 125 bytes/s, no frames resent. |
 | 100 kB, automatic region, 50 px/s | Stopped twice by a blocked /64: after about 2.5 and 14 minutes. |
 | 100 kB with resuming, automatic region, 50 px/s | Intact after three runs. Run 1 sent 263 of 572 chunks before a block; run 2 resumed there and reached 530 before the next block; run 3, from a second /64 with `--source`, resumed at 530, sent the last 7,250 bytes, and the SHA-256 hash matched. |
+| 5 kB encrypted, two /64s on one host, automatic region, 50 px/s | Both sides reported an encrypted connection; intact in 41 s, 121 bytes/s (97% of the maximum at that rate, 30 chunks of 167 bytes), no frames resent. |
 | 100 kB between two /64s on one host, automatic region, 50 px/s | Intact after three runs, both parties on one host, each with `--source` on its own /64. The sender's /64 was blocked twice, at 103 and at 324 of 572 chunks; each time the run resumed once it was clear again, 8 to 12 minutes later. The last run sent 248 chunks with only 4 resends, and the SHA-256 hash matched. |
 
 **What the damage is.** While pixels got through, nearly every wrong pixel
@@ -732,6 +793,14 @@ Among other things, the tests check that:
 - an interrupted transfer resumes and sends only the missing chunks, and
   a changed file is sent in full;
 - an unknown key is refused, and an existing file is not overwritten;
+- encrypted frames reject a wrong index, a wrong key and any changed byte,
+  and the key derivation matches the specification's test vector;
+- encrypted transfers arrive intact under damage, at speed without it, and
+  at positions that the seed alone does not give;
+- a receiver with `--encrypt` ignores a clear request, and a sender with
+  `--encrypt` refuses a signed reply without encryption;
+- a transfer interrupted in phase 1 resumes in phase 2, and maps from
+  earlier versions are still read;
 - `--source` binds the ping socket, or passes the address to fping, and
   an interface name gives that interface's stable global address.
 

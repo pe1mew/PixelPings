@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 ## @file pixeltransfer.py
-## @brief Transfer files over the Pixelpings canvas (pixelTransfer, phase 1).
+## @brief Transfer files over the Pixelpings canvas (pixelTransfer, phases 1 and 2).
 ##
-## @details The script implements phase 1 of `pixelTransfer.md`: files are
-## coded into the colours of pixels that are scattered over the canvas in a
+## @details The script implements `pixelTransfer.md`: files are coded into
+## the colours of pixels that are scattered over the canvas in a
 ## pseudo-random pattern derived from a shared seed. Two peers identify each
-## other with Ed25519 keys in a signed handshake, then transfer files in the
-## clear. Damaged or lost frames are repaired or sent again until every file
-## is complete, and each file is checked against a signed SHA-256 hash.
+## other with Ed25519 keys in a signed handshake, then transfer files. In
+## phase 1 the frames are clear and each file is checked against a signed
+## SHA-256 hash. In phase 2 (`--encrypt`) the handshake also agrees session
+## keys with X25519, every frame is encrypted and authenticated with
+## ChaCha20-Poly1305, and the session pixels are at positions that the seed
+## alone does not reveal. Damaged or lost frames are repaired or sent again
+## until every file is complete.
 ##
 ## @par Structure
 ## - `PositionStream` produces the pseudo-random pixel positions (spec
-##   section 11), and `encode_frame()` / `decode_frame()` code frames of 64
-##   pixels (section 12).
+##   section 11). `encode_frame()` / `decode_frame()` code clear frames of 64
+##   pixels, and `encode_secure_frame()` / `decode_secure_frame()` encrypted
+##   ones (section 12).
 ## - `Peer` is the protocol state machine. It does no input or output of its
 ##   own: `on_snapshot()` and `on_px()` feed it the canvas, and `tick()`,
 ##   called every 100 ms, returns the pixels to paint. This makes the
@@ -35,7 +40,7 @@
 ##    answers. After the handshake, files are offered, sent in DATA frames,
 ##    acknowledged with selective ACKs, and confirmed with FILE-DONE. Then
 ##    the initiator closes the connection and both peers stop.
-"""Transfer files over the Pixelpings canvas (pixelTransfer, phase 1)."""
+"""Transfer files over the Pixelpings canvas (pixelTransfer, phases 1 and 2)."""
 
 import argparse
 import base64
@@ -64,12 +69,17 @@ from collections.abc import Callable, Iterable
 from io import BytesIO
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 PIXELPINGS_PREFIX = "2001:678:ed0:1225"  ##< Address prefix of the Pixelpings server.
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Pixelpings server URL.
@@ -83,7 +93,13 @@ FRAME_BYTES = FRAME_PIXELS * 3  ##< Bytes per frame.
 HEADER_BYTES = 8  ##< Phase 1 frame header size.
 CRC_BYTES = 4  ##< Phase 1 frame CRC size.
 BODY_BYTES = FRAME_BYTES - HEADER_BYTES - CRC_BYTES  ##< Largest message body.
-CHUNK_BYTES = BODY_BYTES - 5  ##< File bytes per DATA frame (C).
+CHUNK_BYTES = BODY_BYTES - 5  ##< File bytes per DATA frame (C), phase 1.
+TAG_BYTES = 16  ##< Phase 2 Poly1305 tag size.
+SECURE_HEADER_BYTES = 4  ##< Phase 2 plaintext header size.
+## Largest message body in phase 2.
+SECURE_BODY_BYTES = FRAME_BYTES - TAG_BYTES - SECURE_HEADER_BYTES
+SECURE_CHUNK_BYTES = SECURE_BODY_BYTES - 5  ##< File bytes per DATA frame (C), phase 2.
+CAP_ENCRYPT = 1  ##< Capability bit in HELLO and HELLO-REPLY: encryption (phase 2).
 MAX_NAME_BYTES = 64  ##< Longest file name in a FILE-OFFER, in UTF-8 bytes.
 
 DEFAULT_RATE = 95.0  ##< Default sending rate in pixels per second.
@@ -152,7 +168,10 @@ REPLY_FORMAT = ">BBBB4H16s32s32s"  ##< HELLO-REPLY body layout, signature exclud
 OFFER_FORMAT = ">BQ32sB"  ##< FILE-OFFER fields before the name.
 ANSWER_FORMAT = ">BBI"  ##< FILE-ANSWER: transfer ID, status, first missing chunk.
 RESUME_BITS = 128  ##< Chunks after the first missing one that FILE-ANSWER describes.
-MAP_MAGIC = b"pixelTransfer map 1\n"  ##< First bytes of a `.part.map` file.
+MAP_MAGIC = b"pixelTransfer map 2\n"  ##< First bytes of a `.part.map` file.
+MAP_FORMAT = ">Q32sH"  ##< Map fields: file size, SHA-256, chunk size.
+OLD_MAP_MAGIC = b"pixelTransfer map 1\n"  ##< Earlier map, without chunk size (phase 1).
+OLD_MAP_FORMAT = ">Q32s"  ##< Earlier map fields: file size, SHA-256.
 MAP_SAVE_INTERVAL = 2.0  ##< Seconds between saves of the chunk map.
 
 Region = tuple[int, int, int, int]  ##< x0, y0, width, height.
@@ -197,6 +216,32 @@ def session_key(seed: bytes, handshake_hash: bytes) -> bytes:
     return hkdf(seed, handshake_hash, b"positions")
 
 
+def session_keys(shared: bytes, handshake_hash: bytes) -> tuple[bytes, bytes, bytes]:
+    """Return the phase 2 session keys (spec 17.3).
+
+    @param shared The X25519 shared secret Z.
+    @param handshake_hash The handshake hash H.
+    @return `(k_IR, k_RI, K_pos)`: the key of the frames from initiator to
+            responder, the key of the frames back, and the position key.
+    """
+    okm = hkdf(shared, handshake_hash, b"pixelTransfer v1 keys", 96)
+    return okm[:32], okm[32:64], okm[64:]
+
+
+def x25519_public(key: X25519PrivateKey) -> bytes:
+    """Return the raw 32-byte public key of an X25519 private key."""
+    return key.public_key().public_bytes(serialization.Encoding.Raw,
+                                         serialization.PublicFormat.Raw)
+
+
+def x25519_shared(key: X25519PrivateKey, peer: bytes) -> bytes | None:
+    """Return the X25519 shared secret, or None for an unusable peer key."""
+    try:
+        return key.exchange(X25519PublicKey.from_public_bytes(peer))
+    except ValueError:
+        return None
+
+
 def check_region(region: Region) -> str | None:
     """Check that a region lies on the canvas and is large enough.
 
@@ -225,9 +270,9 @@ def candidate_regions() -> list[Region]:
             + [(column * strip, 0, strip, HEIGHT) for column in range(GRID_COLUMNS)])
 
 
-def chunk_bytes(size: int, chunks: Iterable[int]) -> int:
+def chunk_bytes(size: int, chunks: Iterable[int], chunk: int = CHUNK_BYTES) -> int:
     """Return the number of file bytes in the given chunks of a file."""
-    return sum(max(0, min(CHUNK_BYTES, size - chunk * CHUNK_BYTES)) for chunk in chunks)
+    return sum(max(0, min(chunk, size - index * chunk)) for index in chunks)
 
 
 def rate_text(size: int, earlier: int, seconds: float) -> str:
@@ -358,6 +403,52 @@ def decode_frame(data: bytes, index: int) -> tuple[int, int, bytes] | None:
     if version_kind >> 4 != VERSION or frame_index != index or length > BODY_BYTES:
         return None
     return version_kind & 0x0F, floor_delta, payload[HEADER_BYTES:HEADER_BYTES + length]
+
+
+def frame_nonce(index: int) -> bytes:
+    """Return the ChaCha20-Poly1305 nonce of a phase 2 frame (spec 12.2)."""
+    return bytes(4) + struct.pack(">Q", index)
+
+
+def encode_secure_frame(cipher: ChaCha20Poly1305, kind: int, index: int,
+                        floor_delta: int, body: bytes) -> bytes:
+    """Code an encrypted phase 2 frame (spec section 12.2).
+
+    @param cipher The sending direction's cipher.
+    @param kind Frame type.
+    @param index Frame index; it gives the nonce and is not transmitted.
+    @param floor_delta Frame index minus the sender's floor, 0 to 255.
+    @param body Message body, at most SECURE_BODY_BYTES.
+    @return FRAME_BYTES bytes: ciphertext and tag.
+    """
+    if len(body) > SECURE_BODY_BYTES:
+        raise ValueError("message body too long")
+    plain = (struct.pack(">BBBB", VERSION << 4 | kind, 0, len(body), floor_delta)
+             + body + bytes(SECURE_BODY_BYTES - len(body)))
+    return cipher.encrypt(frame_nonce(index), plain, None)
+
+
+def decode_secure_frame(cipher: ChaCha20Poly1305, data: bytes,
+                        index: int) -> tuple[int, int, bytes] | None:
+    """Check and decrypt a phase 2 frame.
+
+    @param cipher The receiving direction's cipher.
+    @param data FRAME_BYTES bytes read from the frame's positions.
+    @param index The frame index those positions belong to.
+    @return `(type, floor delta, body)`, or None if the tag, version or
+            length is wrong: a damaged, old or forged frame.
+    """
+    if len(data) != FRAME_BYTES:
+        return None
+    try:
+        plain = cipher.decrypt(frame_nonce(index), data, None)
+    except InvalidTag:
+        return None
+    version_kind, _, length, floor_delta = struct.unpack(">BBBB", plain[:SECURE_HEADER_BYTES])
+    if version_kind >> 4 != VERSION or length > SECURE_BODY_BYTES:
+        return None
+    return (version_kind & 0x0F, floor_delta,
+            plain[SECURE_HEADER_BYTES:SECURE_HEADER_BYTES + length])
 
 
 def encode_ack(base: int, received: Iterable[int]) -> bytes:
@@ -601,6 +692,7 @@ class Peer:
         wall: Callable[[], float] = time.time,
         verbose: bool = False,
         max_repairs: int = MAX_REPAIRS,
+        encrypt: bool = False,
     ) -> None:
         """Create a peer.
 
@@ -621,6 +713,9 @@ class Peer:
         @param verbose Report every lost frame.
         @param max_repairs Repaints per pixel before a frame is left to the
                retransmission timers.
+        @param encrypt Use phase 2: the initiator asks for it and refuses a
+               connection without it; the responder then refuses requests
+               without it. A responder without it accepts both phases.
         """
         self.initiator = initiator  ##< Role.
         self.seed = seed  ##< Seed bytes.
@@ -636,6 +731,13 @@ class Peer:
         self.wall = wall  ##< Wall clock.
         self.verbose = verbose  ##< Report every lost frame.
         self.max_repairs = max_repairs  ##< Repaints per pixel of a frame not held.
+        self.encrypt = encrypt  ##< Ask for (initiator) or require (responder) phase 2.
+        self.encrypted = False  ##< This connection uses phase 2.
+        self.ephemeral: X25519PrivateKey | None = None  ##< Own ephemeral key, phase 2.
+        self.shared = b""  ##< X25519 shared secret until the keys are derived.
+        self.cipher_out: ChaCha20Poly1305 | None = None  ##< Cipher of own session frames.
+        self.cipher_in: ChaCha20Poly1305 | None = None  ##< Cipher of the peer's frames.
+        self.chunk = CHUNK_BYTES  ##< File bytes per DATA frame in this connection.
 
         self.boot = bootstrap_key(seed)  ##< K_boot.
         self.out_direction = 0 if initiator else 1  ##< Direction of own frames.
@@ -680,7 +782,7 @@ class Peer:
         self.held: list[OutFrame] = []  ##< Held frames of the handshake.
         self.answered: set[bytes] = set()  ##< Nonces of the HELLOs answered.
         self.refused: set[bytes] = set()  ##< Keys already reported as refused.
-        self.warned_encryption = False  ##< Encryption request reported.
+        self.warned_plain = False  ##< Request without encryption reported.
         self.close_time: float | None = None  ##< Time CLOSE was sent or received.
 
         self.transfer_id = 0  ##< Last outgoing transfer ID.
@@ -805,12 +907,20 @@ class Peer:
             if self.own.get(position, (None,))[0] is frame:
                 del self.own[position]
 
-    def _read(self, positions: PositionStream, index: int) -> tuple[int, int, bytes] | None:
-        """Read and decode a frame from the mirror."""
+    def _read(self, positions: PositionStream, index: int,
+              cipher: ChaCha20Poly1305 | None = None) -> tuple[int, int, bytes] | None:
+        """Read and decode a frame from the mirror.
+
+        @param positions Stream the frame belongs to.
+        @param index Frame index.
+        @param cipher Cipher of an encrypted stream, or None for a clear one.
+        """
         mirror = self.mirror
         data = b"".join(
             mirror[3 * p:3 * p + 3] for p in positions.frame(index)
         )
+        if cipher is not None:
+            return decode_secure_frame(cipher, data, index)
         return decode_frame(data, index)
 
     def _process(self, frames: set[int], boot_touched: bool, now: float) -> None:
@@ -823,7 +933,7 @@ class Peer:
         for index in sorted(frames):
             if self.finished or not session_in.wanted(index):
                 continue
-            decoded = self._read(session_in.positions, index)
+            decoded = self._read(session_in.positions, index, self.cipher_in)
             if decoded is not None:
                 kind, floor_delta, body = decoded
                 self.stats["received"] += 1
@@ -935,7 +1045,11 @@ class Peer:
             list(stream.unacked) + ([index] if message.reliable else []),
             default=index,
         )
-        data = encode_frame(message.kind, index, min(255, index - floor), message.body)
+        delta = min(255, index - floor)
+        if stream is self.session_out and self.cipher_out is not None:
+            data = encode_secure_frame(self.cipher_out, message.kind, index, delta, message.body)
+        else:
+            data = encode_frame(message.kind, index, delta, message.body)
         frame = OutFrame(index, message, data, stream.positions.frame(index))
         if message.reliable:
             stream.unacked[index] = frame
@@ -1190,9 +1304,13 @@ class Peer:
     def _send_hello(self, now: float) -> None:
         """Paint a new HELLO (spec section 16)."""
         x0, y0, width, height = self.region
+        caps, ephemeral = 0, bytes(32)
+        if self.encrypt:
+            self.ephemeral = X25519PrivateKey.generate()
+            caps, ephemeral = CAP_ENCRYPT, x25519_public(self.ephemeral)
         self.hello_body = struct.pack(
-            HELLO_FORMAT, VERSION, 0, FRAME_PIXELS, int(self.rate),
-            x0, y0, width, height, int(self.wall()), os.urandom(16), bytes(32),
+            HELLO_FORMAT, VERSION, caps, FRAME_PIXELS, int(self.rate),
+            x0, y0, width, height, int(self.wall()), os.urandom(16), ephemeral,
         )
         self._release_held()
         self.held.append(self._send_frame(
@@ -1250,11 +1368,13 @@ class Peer:
             return None
         if not self._parameters_match(version, size, (x0, y0, width, height), region):
             return None
-        if caps & 1:
-            if not self.warned_encryption:
-                self.warned_encryption = True
-                self.log("Peer asks for encryption (phase 2), which is not "
-                         "implemented yet; ignored.")
+        if caps & ~CAP_ENCRYPT:
+            return None
+        if self.encrypt and not caps & CAP_ENCRYPT:
+            if not self.warned_plain:
+                self.warned_plain = True
+                self.log("Ignored a connection request without encryption "
+                         "(listening with --encrypt).")
             return None
         return stamp, nonce
 
@@ -1271,14 +1391,25 @@ class Peer:
         @param region Region the HELLO was read in.
         @param now Monotonic time.
         """
-        nonce = struct.unpack(HELLO_FORMAT, body)[9]
+        fields = struct.unpack(HELLO_FORMAT, body)
+        caps, nonce, peer_ephemeral = fields[1] & CAP_ENCRYPT, fields[9], fields[10]
+        own_ephemeral = bytes(32)
+        if caps:
+            ephemeral = X25519PrivateKey.generate()
+            shared = x25519_shared(ephemeral, peer_ephemeral)
+            if shared is None:
+                self.answered.add(nonce)
+                return
+            own_ephemeral = x25519_public(ephemeral)
         self._release_held()
         if region != self.region:
             self._set_region(region)
         self.hello_body = body
+        self.encrypted = bool(caps)
+        self.shared = shared if caps else b""
         reply = struct.pack(
-            REPLY_FORMAT, VERSION, 0, FRAME_PIXELS, int(self.rate),
-            *self.region, os.urandom(16), bytes(32), self.own_key,
+            REPLY_FORMAT, VERSION, caps, FRAME_PIXELS, int(self.rate),
+            *self.region, os.urandom(16), own_ephemeral, self.own_key,
         )
         self.handshake_hash = self._hash(reply)
         signature = self.key.sign(b"pixelTransfer responder" + self.handshake_hash)
@@ -1298,9 +1429,10 @@ class Peer:
         except struct.error:
             return
         signature = body[size:size + 64]
-        version, caps, frame_size, _, x0, y0, width, height, _, _, responder_key = fields
-        if (not self._parameters_match(version, frame_size, (x0, y0, width, height),
-                                       self.region) or caps & 1):
+        (version, caps, frame_size, _, x0, y0, width, height, _, responder_ephemeral,
+         responder_key) = fields
+        if not self._parameters_match(version, frame_size, (x0, y0, width, height),
+                                      self.region):
             return
         handshake_hash = self._hash(body[:size])
         if responder_key != self.peer_key:
@@ -1308,6 +1440,15 @@ class Peer:
             return
         if not verify(responder_key, signature, b"pixelTransfer responder" + handshake_hash):
             return
+        if caps != (CAP_ENCRYPT if self.encrypt else 0):
+            self._fail("the peer answered without encryption, which --encrypt requires"
+                       if self.encrypt else "the peer answered with unknown capabilities")
+            return
+        if self.encrypt:
+            shared = x25519_shared(self.ephemeral, responder_ephemeral)
+            if shared is None:
+                return
+            self.encrypted, self.shared = True, shared
         self.handshake_hash = handshake_hash
         self._start_session()
         self._release_held()
@@ -1334,8 +1475,19 @@ class Peer:
         self._established(now)
 
     def _start_session(self) -> None:
-        """Create the session streams from the handshake hash."""
-        key = session_key(self.seed, self.handshake_hash)
+        """Create the session streams, and in phase 2 the ciphers.
+
+        In phase 2 the keys come from the X25519 shared secret and the
+        handshake hash; the ephemeral key and the secret are then dropped.
+        """
+        if self.encrypted:
+            k_ir, k_ri, key = session_keys(self.shared, self.handshake_hash)
+            out_key, in_key = (k_ir, k_ri) if self.initiator else (k_ri, k_ir)
+            self.cipher_out, self.cipher_in = ChaCha20Poly1305(out_key), ChaCha20Poly1305(in_key)
+            self.chunk = SECURE_CHUNK_BYTES
+            self.shared, self.ephemeral = b"", None
+        else:
+            key = session_key(self.seed, self.handshake_hash)
         out_direction = 0 if self.initiator else 1
         self.session_out = OutStream(PositionStream(key, out_direction, self.region))
         self.session_in = InStream(PositionStream(key, 1 - out_direction, self.region))
@@ -1344,7 +1496,8 @@ class Peer:
         """Enter the established state."""
         self.state = "established"
         self.last_valid = self.last_built = now
-        self.log(f"Connected to {raw_fingerprint(self.peer_key)}.")
+        how = "encrypted" if self.encrypted else "not encrypted"
+        self.log(f"Connected to {raw_fingerprint(self.peer_key)} ({how}).")
         if self.initiator:
             self._release_held()
             self._next_file(now)
@@ -1416,12 +1569,13 @@ class Peer:
             fields = struct.pack(
                 OFFER_FORMAT, self.transfer_id, size, digest.digest(), len(name)
             ) + name
-            signature = self.key.sign(b"pixelTransfer offer" + self.handshake_hash + fields)
-            chunks = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+            if not self.encrypted:
+                fields += self.key.sign(b"pixelTransfer offer" + self.handshake_hash + fields)
+            chunks = (size + self.chunk - 1) // self.chunk
             self.tx = {"id": self.transfer_id, "path": path, "file": handle, "size": size,
                        "chunks": chunks, "next": 0, "acked": 0, "state": "offered",
                        "start": now, "skip": set()}
-            self.control.append(Message(FILE_OFFER, fields + signature))
+            self.control.append(Message(FILE_OFFER, fields))
             self.log(f"Offering {path.name} ({size} bytes, {chunks} chunks).")
             return
         if self.initiator and self.close_time is None:
@@ -1439,8 +1593,8 @@ class Peer:
             return None
         chunk = tx["next"]
         tx["next"] += 1
-        tx["file"].seek(chunk * CHUNK_BYTES)
-        data = tx["file"].read(CHUNK_BYTES)
+        tx["file"].seek(chunk * self.chunk)
+        data = tx["file"].read(self.chunk)
         return Message(DATA, struct.pack(">BI", tx["id"], chunk) + data,
                        on_ack=lambda now, tx=tx: self._chunk_acked(tx))
 
@@ -1465,7 +1619,7 @@ class Peer:
                 if bitmap[bit // 8] & (0x80 >> (bit % 8)) and first + bit < tx["chunks"]:
                     skip.add(first + bit)
             tx["skip"] = skip
-            tx["earlier"] = chunk_bytes(tx["size"], skip)
+            tx["earlier"] = chunk_bytes(tx["size"], skip, self.chunk)
             tx["next"] = first
             tx["acked"] = len(skip)
             tx["state"] = "sending" if tx["acked"] < tx["chunks"] else "waiting"
@@ -1567,27 +1721,52 @@ class Peer:
                     bits[chunk // 8] |= 0x80 >> (chunk % 8)
             path = self._map_path(rx["part"])
             temporary = path.with_name(path.name + ".tmp")
-            temporary.write_bytes(MAP_MAGIC + struct.pack(">Q32s", rx["size"], rx["digest"])
-                                  + bytes(bits))
+            temporary.write_bytes(MAP_MAGIC + struct.pack(MAP_FORMAT, rx["size"], rx["digest"],
+                                                          self.chunk) + bytes(bits))
             os.replace(temporary, path)
         except (OSError, ValueError) as exc:
             self.log(f"Cannot save the chunk map of {rx['part']}: {exc}")
 
     def _load_map(self, part: Path, size: int, digest: bytes, chunks: int) -> bytearray | None:
-        """Return the chunks held in a `.part` file of the same file, if any."""
+        """Return the chunks held in a `.part` file of the same file, if any.
+
+        A map written with another chunk size (the other phase) is converted:
+        a chunk counts as held if all its bytes are in chunks held there.
+        """
         try:
             data = self._map_path(part).read_bytes()
             if not part.is_file():
                 return None
         except OSError:
             return None
-        head = len(MAP_MAGIC) + 40
-        if not data.startswith(MAP_MAGIC) or len(data) != head + (chunks + 7) // 8:
+        if data.startswith(MAP_MAGIC):
+            head = len(MAP_MAGIC) + struct.calcsize(MAP_FORMAT)
+            if len(data) < head:
+                return None
+            old_size, old_digest, old_chunk = struct.unpack(MAP_FORMAT, data[len(MAP_MAGIC):head])
+        elif data.startswith(OLD_MAP_MAGIC):
+            head = len(OLD_MAP_MAGIC) + struct.calcsize(OLD_MAP_FORMAT)
+            if len(data) < head:
+                return None
+            old_size, old_digest = struct.unpack(OLD_MAP_FORMAT, data[len(OLD_MAP_MAGIC):head])
+            old_chunk = CHUNK_BYTES
+        else:
             return None
-        if struct.unpack(">Q32s", data[len(MAP_MAGIC):head]) != (size, digest):
+        if (old_size, old_digest) != (size, digest) or old_chunk == 0:
             return None
+        old_chunks = (size + old_chunk - 1) // old_chunk
         bits = data[head:]
-        return bytearray(1 if bits[k // 8] & (0x80 >> (k % 8)) else 0 for k in range(chunks))
+        if len(bits) != (old_chunks + 7) // 8:
+            return None
+        held = [bool(bits[k // 8] & (0x80 >> (k % 8))) for k in range(old_chunks)]
+        if old_chunk == self.chunk:
+            return bytearray(held)
+        have = bytearray(chunks)
+        for k in range(chunks):
+            first = k * self.chunk
+            last = min(size, first + self.chunk) - 1
+            have[k] = all(held[first // old_chunk:last // old_chunk + 1])
+        return have
 
     def _remove_map(self, part: Path) -> None:
         """Delete the chunk map of a `.part` file."""
@@ -1602,8 +1781,8 @@ class Peer:
         transfer_id, size, digest, name_length = struct.unpack(OFFER_FORMAT, body[:head])
         fields = body[:head + name_length]
         signature = body[head + name_length:head + name_length + 64]
-        if not verify(self.peer_key, signature,
-                      b"pixelTransfer offer" + self.handshake_hash + fields):
+        if not self.encrypted and not verify(
+                self.peer_key, signature, b"pixelTransfer offer" + self.handshake_hash + fields):
             self.log("Ignored a file offer with an invalid signature.")
             return
         if self.rx is not None and self.rx["id"] == transfer_id and self.rx["digest"] == digest:
@@ -1618,7 +1797,7 @@ class Peer:
             self.log(f"Refused {name}: the file exists.")
             self._answer(transfer_id, 2)
             return
-        chunks = (size + CHUNK_BYTES - 1) // CHUNK_BYTES
+        chunks = (size + self.chunk - 1) // self.chunk
         have = self._load_map(part, size, digest, chunks)
         try:
             handle = part.open("r+b") if have is not None else part.open("wb")
@@ -1634,7 +1813,8 @@ class Peer:
                    "target": target, "part": part, "file": handle, "chunks": chunks,
                    "have": have, "count": count, "state": "receiving",
                    "start": now, "saved": now,
-                   "earlier": chunk_bytes(size, (k for k, held in enumerate(have) if held))}
+                   "earlier": chunk_bytes(size, (k for k, held in enumerate(have) if held),
+                                          self.chunk)}
         self._answer(transfer_id, 0, have)
         if count:
             self.log(f"Resuming {name} ({size} bytes): {count} of {chunks} chunks "
@@ -1653,9 +1833,9 @@ class Peer:
             return
         if chunk >= rx["chunks"] or rx["have"][chunk]:
             return
-        if len(data) != min(CHUNK_BYTES, rx["size"] - chunk * CHUNK_BYTES):
+        if len(data) != min(self.chunk, rx["size"] - chunk * self.chunk):
             return
-        rx["file"].seek(chunk * CHUNK_BYTES)
+        rx["file"].seek(chunk * self.chunk)
         rx["file"].write(data)
         rx["have"][chunk] = 1
         rx["count"] += 1
@@ -1713,10 +1893,10 @@ class Peer:
         """Return a one-line progress summary."""
         parts = [self.state]
         if self.tx is not None:
-            done = min(self.tx["acked"] * CHUNK_BYTES, self.tx["size"])
+            done = min(self.tx["acked"] * self.chunk, self.tx["size"])
             parts.append(f"sending {self.tx['path'].name} {done}/{self.tx['size']} bytes")
         if self.rx is not None and self.rx["state"] == "receiving":
-            done = min(self.rx["count"] * CHUNK_BYTES, self.rx["size"])
+            done = min(self.rx["count"] * self.chunk, self.rx["size"])
             parts.append(f"receiving {self.rx['name']} {done}/{self.rx['size']} bytes")
         stats = self.stats
         parts.append(f"frames {stats['frames']} resent {stats['resent']} "
@@ -2130,8 +2310,6 @@ def parse_region(text: str) -> Region | None:
 
 def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """Run `listen` or `send`."""
-    if args.encrypt:
-        parser.error("encryption (phase 2) is not implemented yet")
     problem = check_region(args.region) if args.region is not None else None
     if problem:
         parser.error(problem)
@@ -2190,10 +2368,14 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     peer = Peer(args.command == "send", seed, key, peer_key, args.region, rate,
                 files, download_dir, args.overwrite, log_line, verbose=args.verbose,
-                max_repairs=args.repairs)
+                max_repairs=args.repairs, encrypt=args.encrypt)
+    if args.encrypt:
+        phase = "; encryption required"
+    else:
+        phase = "; not encrypted" if args.command == "send" else ""
     log_line(f"Own key {fingerprint(key.public_key())}, peer "
              f"{raw_fingerprint(peer_key)}; sending with {pinger.method} at {rate:g} px/s, "
-             f"{args.repairs} repairs per pixel.")
+             f"{args.repairs} repairs per pixel{phase}.")
     log_line("Waiting for the peer." if args.command == "send" else "Listening.")
     return run_peer(peer, args.server, pinger)
 
@@ -2205,7 +2387,7 @@ def main(argv: list[str] | None = None) -> int:
     @return Exit status.
     """
     parser = argparse.ArgumentParser(
-        description="Transfer files over the Pixelpings canvas (pixelTransfer, phase 1)."
+        description="Transfer files over the Pixelpings canvas (pixelTransfer)."
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -2246,7 +2428,11 @@ def main(argv: list[str] | None = None) -> int:
                          help="send pings from this IPv6 address, or from the global "
                          "address of this interface; the server counts its /64 "
                          "(default: chosen by the system)")
-        sub.add_argument("--encrypt", action="store_true", help="use phase 2 (not implemented yet)")
+        sub.add_argument("--encrypt", action="store_true",
+                         help="encrypt the connection (phase 2) and refuse it without "
+                         "encryption" if name == "send" else
+                         "accept only encrypted connections (phase 2); without it, "
+                         "both kinds are accepted")
         sub.add_argument("-v", "--verbose", action="store_true",
                          help="report every lost frame and why")
         sub.add_argument("--repairs", type=int, default=MAX_REPAIRS,

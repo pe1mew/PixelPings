@@ -28,7 +28,7 @@ that use it in other ways:
 | `pixelheatmap.py` | Record canvas activity, list quiet pixels, save a heatmap. |
 | `pixeltransfer.py` | Transfer files between two parties over the canvas. |
 | `pixelMorse.md` | Specification of the Morse code signalling. |
-| `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phase 1 implemented). |
+| `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phases 1 and 2 implemented). |
 | `pixelTransferGuide.md` | Guide to file transfer: how it works, setup, use, output, troubleshooting, results. |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
@@ -333,7 +333,7 @@ The Morse tools now default to the quietest pixel, (1489, 383).
 **Question:** can two parties exchange files of any type over the canvas,
 faster than Morse code and hard for others to read along?
 
-`pixeltransfer.py` implements phase 1 of the specification in
+`pixeltransfer.py` implements phases 1 and 2 of the specification in
 [pixelTransfer.md](pixelTransfer.md). The
 [pixelTransfer guide](pixelTransferGuide.md) explains in full how it works,
 how to use it, how to read its output and what to do when something goes
@@ -342,8 +342,12 @@ colour. 64 pixels form a frame with a CRC, and the frames' pixels are
 scattered over the canvas in a pseudo-random pattern that only the two
 parties can compute from a shared seed. The parties identify each other
 with Ed25519 keys in a signed handshake. The receiver acknowledges what it
-has; the sender repaints damaged pixels and resends lost frames. Phase 1
-sends the data in the clear; encryption is phase 2, not yet implemented.
+has; the sender repaints damaged pixels and resends lost frames. Phase 1,
+the default, sends the data in the clear. Phase 2 (`--encrypt`) agrees
+fresh keys in the handshake with X25519, encrypts and authenticates every
+frame with ChaCha20-Poly1305, and puts the data pixels at positions that
+the seed alone does not reveal; a frame then carries 167 instead of 175
+file bytes.
 
 ### Preparing
 
@@ -491,6 +495,10 @@ with `--source`: the sender's /64 was blocked twice and the transfer resumed
 each time it was clear again, 8 to 12 minutes later, until the hash matched.
 Right after a block, the other /64s of the same connection still painted
 every test pixel, so a block covers one /64, not the whole connection.
+Phase 2 was then checked live with a 5 kB file between the same two /64s:
+both sides reported an encrypted connection, and the file arrived intact
+in 41 s at 121 bytes/s, 97% of the maximum at 50 px/s, without a single
+resent frame.
 
 ## Contributing
 

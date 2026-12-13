@@ -2,8 +2,8 @@
 
 **Status:** draft specification. Phase 1 is implemented in
 `pixeltransfer.py`, including the automatic region choice (section 11.4),
-the detection of a blocked /64 (section 9.4) and resuming (section 18);
-phase 2 is not. How to use the tool, and what its output means, is in the
+the detection of a blocked /64 (section 9.4) and resuming (section 18).
+Phase 2 is implemented as well, with `--encrypt`. How to use the tool, and what its output means, is in the
 [pixelTransfer guide](pixelTransferGuide.md).
 
 This document specifies how two parties exchange files of any type over the
@@ -513,6 +513,15 @@ version, the accepted capabilities, N, R and region (12 bytes), nonce `n_R`
 (16), ephemeral key `E_R` (32, zeros in phase 1), identity key `S_R` (32),
 and signature `sig_R` (64).
 
+**Choosing the phase.** The responder accepts exactly the capabilities of
+the HELLO, so bit 0 of the HELLO decides the phase. A HELLO with any other
+bit set is ignored. A responder started with `--encrypt` ignores a HELLO
+without bit 0. An initiator started with `--encrypt` ends the handshake
+with an error when a correctly signed HELLO-REPLY does not have bit 0: the
+signature shows that the responder itself chose not to encrypt, which
+`--encrypt` does not allow. An attacker cannot strip the bit, because H,
+and so both signatures, cover both messages.
+
 **AUTH** (initiator to responder, bootstrap frame 1, 96 bytes): identity key
 `S_I` (32) and signature `sig_I` (64).
 
@@ -602,7 +611,10 @@ K_pos = OKM[64:96]   # position key for the session streams
 ```
 
 - The ephemeral keys are used once and then wiped, which gives forward
-  secrecy.
+  secrecy. The initiator makes a new one for every HELLO, the responder for
+  every HELLO-REPLY.
+- A peer ephemeral key that gives an all-zero Z (a low-order point) is
+  refused: the responder ignores the HELLO, the initiator the reply.
 - Because K_pos depends on Z, an observer who knows the seed still cannot
   predict where session pixels are. The seed protects only the handshake.
 - Each frame is encrypted with ChaCha20-Poly1305 (section 12.2). Nonces are
@@ -648,15 +660,18 @@ chunk F (uint32). When resuming, a 16-byte bitmap follows: bit i (`0x80 >>
 Without a bitmap, F is 0 and the whole file is sent.
 
 **Resuming.** The receiver keeps an incomplete download as `<name>.part`,
-with `<name>.part.map` next to it: the file size, its SHA-256 and one bit
-per chunk received. It writes the map at most every 2 s, after the data is
+with `<name>.part.map` next to it: the file size, its SHA-256, the chunk
+size and one bit per chunk received. It writes the map at most every 2 s, after the data is
 on disk, and when the transfer stops early. When a later connection offers
 a file with the same name, size and hash, the receiver keeps the `.part`
 file and answers with the first missing chunk and the bitmap. The sender
 skips every chunk before F and every chunk whose bit is set, and sends all
 others, including any the bitmap cannot describe; duplicates are ignored.
 If the offer does not match the map, the receiver starts again from an
-empty `.part` file. Transfers often stop part-way because the server stops
+empty `.part` file. The chunk size differs between the phases; when the
+map was written with the other one, a chunk counts as received if all its
+bytes lie in chunks received then, so a transfer can be resumed in the
+other phase. Transfers often stop part-way because the server stops
 painting a /64's pixels for a while (section 9.4), so resuming saves
 sending everything again.
 
@@ -759,21 +774,39 @@ direction 1, outputs 0-7:
 Because the canvas width is even, direction 0 gets the even columns and
 direction 1 the odd ones.
 
+Phase 2 key derivation (section 17.3), with the X25519 private keys 32
+bytes of `0x01` (initiator) and 32 bytes of `0x02` (responder), and H = 32
+zero bytes:
+
+```
+E_I   = a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209
+E_R   = ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59
+Z     = 2ed76ab549b1e73c031eb49c9448f0798aea81b698279a0c3dc3e49fbfc4b953
+k_IR  = a1f43f0ed397b95cc708355c9a020d7402f4005ecabbeed99c90267974e8713e
+k_RI  = fd6a95fd3c794eebeecd58f61355dd6625edf5f2eb86592b8f0d5190988182eb
+K_pos = a7c0abbfcd28decc066d396a5a39017cd08e7cd5cbf9a2375530746505552a13
+```
+
+The phase 2 READY frame with index 0 and floor delta 0, encrypted with
+k_IR, starts with `53c20e813ef9a51295022bc538cd5e31` and ends with the
+tag `3f36ab4cfc50bdd15672203f66537b72`.
+
 ## 23. Verification plan
 
 1. **Unit tests:** the position generator against section 22, the frame
    coding with damaged bytes, and the ARQ logic with lost and reordered
-   frames. Done for phase 1 in `test_pixeltransfer.py`.
+   frames. Done for both phases in `test_pixeltransfer.py`.
 2. **Simulated canvas:** an in-process server with a token bucket (100/s,
    burst 500), 100 ms batching, random ping loss and random overwrites.
    Measure throughput and check that every file arrives intact at
-   increasing damage. Done for phase 1; the results are in the readme.
+   increasing damage. Done for both phases; the results are in the readme.
 3. **Live test:** two hosts, each sending from its own /64, transfer a
    1 kB and a 100 kB file in both directions, in phase 1 and in phase 2.
    First check with `send_image.py` that pings from both networks reach
    the canvas. Record throughput, resent frames and repairs. Done for
    phase 1 in one direction; the results are in the readme and the guide.
-   The other direction and phase 2 are still to do.
+   Phase 2 was checked with a 5 kB file between two /64s on one host.
+   The other direction, and a 100 kB file in phase 2, are still to do.
 
 ## 24. Open points
 
