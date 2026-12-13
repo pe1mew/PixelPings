@@ -30,6 +30,13 @@ class SendImageTests(unittest.TestCase):
             ["2001:678:ed0:1225:10:20:ff00:0000"],
         )
 
+    def test_visible_pixel_count_skips_only_fully_transparent_pixels(self) -> None:
+        image = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
+        image.putpixel((0, 0), (255, 0, 0, 255))
+        image.putpixel((2, 1), (0, 0, 255, 1))
+        self.assertEqual(send_image.visible_pixel_count(image), 2)
+        self.assertEqual(send_image.visible_pixel_count(Image.new("RGB", (4, 5))), 20)
+
     def test_validate_placement_rejects_images_outside_canvas(self) -> None:
         with self.assertRaisesRegex(ValueError, "exceeds"):
             send_image.validate_placement(send_image.WIDTH - 1, 0, 2, 1)

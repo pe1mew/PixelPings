@@ -31,7 +31,7 @@ that use it in other ways:
 | `pixelTransfer.md` | Specification of file transfer over the canvas (draft; phases 1 and 2 implemented). |
 | `pixelTransferGuide.md` | Guide to file transfer: how it works, setup, use, output, troubleshooting, results. |
 | `test_send_image.py` | Unit tests for `send_image.py`. |
-| `test_keep_image.py` | Unit tests for the source addresses of `keep_image.py`. |
+| `test_keep_image.py` | Unit tests for `keep_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |

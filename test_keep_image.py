@@ -1,4 +1,4 @@
-"""Tests for the source addresses of keep_image.py."""
+"""Tests for keep_image.py: visible pixels and source addresses."""
 
 import io
 import subprocess
@@ -24,6 +24,17 @@ def completed(returncode: int = 0) -> subprocess.CompletedProcess:
 
 def source_of(command: list[str]) -> str | None:
     return next((part[len("--src="):] for part in command if part.startswith("--src=")), None)
+
+
+class ImageTests(unittest.TestCase):
+    def test_visible_pixel_count_skips_only_fully_transparent_pixels(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
+        image.putpixel((0, 0), (255, 0, 0, 255))
+        image.putpixel((2, 1), (0, 0, 255, 1))
+        self.assertEqual(keep_image.visible_pixel_count(image), 2)
+        self.assertEqual(keep_image.visible_pixel_count(Image.new("RGB", (4, 5))), 20)
 
 
 class SourceTests(unittest.TestCase):

@@ -208,9 +208,8 @@ def visible_pixel_count(image: Image.Image) -> int:
     @param image Image to inspect.
     @return Number of pixels that will be submitted.
     """
-    return sum(
-        alpha != 0 for _, _, _, alpha in image.convert("RGBA").getdata()
-    )
+    alpha = image.convert("RGBA").getchannel("A")
+    return alpha.width * alpha.height - alpha.histogram()[0]
 
 
 def batches(addresses: Iterable[str]) -> Iterator[list[str]]:
