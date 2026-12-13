@@ -49,6 +49,7 @@ import itertools
 import json
 import os
 import queue
+import random
 import shutil
 import socket
 import struct
@@ -113,6 +114,11 @@ MAX_LATENCY_SAMPLES = 100000  ##< Pixel delays kept for the summary.
 READ_TIMEOUT = 30.0  ##< Seconds without data before the stream is reopened.
 CONFIG_ATTEMPTS = 3  ##< Attempts to read the server settings.
 RECONNECT_DELAY = 2.0  ##< Seconds to wait before reconnecting.
+GRID_COLUMNS = 8  ##< Columns of the guard test grid; also the vertical strips.
+GRID_ROWS = 4  ##< Rows of the guard test grid; also the horizontal bands.
+PROBE_PER_CELL = 12  ##< Test pixels per grid cell.
+PROBE_WAIT = 2.0  ##< Seconds to watch after the last test pixel.
+PROBE_MARGIN = 0.05  ##< Share of bad test pixels by which a larger region may lose.
 
 HELLO = 1  ##< Frame type: connection request.
 HELLO_REPLY = 2  ##< Frame type: answer to HELLO, with the responder's identity.
@@ -198,6 +204,23 @@ def check_region(region: Region) -> str | None:
     if width * height < MIN_REGION:
         return f"region must have at least {MIN_REGION} pixels"
     return None
+
+
+def candidate_regions() -> list[Region]:
+    """Return the regions an automatic choice is made from (spec 10.3).
+
+    In order of preference: the whole canvas, the horizontal bands from the
+    top, then the vertical strips from the left.
+    """
+    band, strip = HEIGHT // GRID_ROWS, WIDTH // GRID_COLUMNS
+    return ([(0, 0, WIDTH, HEIGHT)]
+            + [(0, row * band, WIDTH, band) for row in range(GRID_ROWS)]
+            + [(column * strip, 0, strip, HEIGHT) for column in range(GRID_COLUMNS)])
+
+
+def region_text(region: Region) -> str:
+    """Format a region as X,Y,W,H."""
+    return ",".join(str(value) for value in region)
 
 
 class PositionStream:
@@ -548,7 +571,7 @@ class Peer:
         seed: bytes,
         key: Ed25519PrivateKey,
         peer_key: bytes,
-        region: Region = (0, 0, WIDTH, HEIGHT),
+        region: Region | None = (0, 0, WIDTH, HEIGHT),
         rate: float = DEFAULT_RATE,
         files: Iterable[Path] = (),
         download_dir: Path | None = None,
@@ -564,7 +587,9 @@ class Peer:
         @param seed Seed bytes.
         @param key Own private key.
         @param peer_key The peer's raw public key.
-        @param region Region of the canvas to use.
+        @param region Region of the canvas to use, or None to choose one: the
+               initiator tests the canvas for guarded areas, the responder
+               looks for a HELLO in every candidate region.
         @param rate Sending rate in pixels per second.
         @param files Files to send after connecting.
         @param download_dir Directory for received files, or None to refuse
@@ -581,7 +606,7 @@ class Peer:
         self.key = key  ##< Own private key.
         self.own_key = public_raw(key.public_key())  ##< Own raw public key.
         self.peer_key = peer_key  ##< Expected raw public key of the peer.
-        self.region = region  ##< Region of the canvas.
+        self.region: Region | None = None  ##< Region of the canvas, once known.
         self.rate = rate  ##< Sending rate in pixels per second.
         self.files = deque(files)  ##< Files still to send.
         self.download_dir = download_dir  ##< Directory for received files.
@@ -591,13 +616,24 @@ class Peer:
         self.verbose = verbose  ##< Report every lost frame.
         self.max_repairs = max_repairs  ##< Repaints per pixel of a frame not held.
 
-        out_direction = 0 if initiator else 1
-        boot = bootstrap_key(seed)
-        ## Handshake frames sent.
-        self.boot_out = OutStream(PositionStream(boot, out_direction, region))
-        self.boot_in = PositionStream(boot, 1 - out_direction, region)  ##< Handshake frames read.
-        ## Positions of the handshake frames read.
-        self.boot_watch = set(self.boot_in.frame(0)) | set(self.boot_in.frame(1))
+        self.boot = bootstrap_key(seed)  ##< K_boot.
+        self.out_direction = 0 if initiator else 1  ##< Direction of own frames.
+        self.boot_out: OutStream | None = None  ##< Handshake frames sent.
+        self.boot_in: PositionStream | None = None  ##< Handshake frames read.
+        ## Responder: candidate region -> stream whose frame 0 may hold a HELLO.
+        self.hello_streams: dict[Region, PositionStream] = {}
+        if not initiator:
+            for candidate in candidate_regions() if region is None else [region]:
+                self.hello_streams[candidate] = PositionStream(self.boot, 0, candidate)
+        self.boot_watch: set[int] = set()  ##< Positions of the handshake frames read.
+        ## Guard test pixels: position -> [colour, cell, appeared, reverted].
+        self.probe: dict[int, list] = {}
+        self.probe_queue: deque[int] = deque()  ##< Test pixels still to send.
+        self.probe_last = 0.0  ##< Time the last test pixel was sent.
+        if region is not None:
+            self._set_region(region)
+        else:
+            self._watch_bootstrap()
         self.session_out: OutStream | None = None  ##< Session frames sent.
         self.session_in: InStream | None = None  ##< Session frames read.
 
@@ -611,7 +647,8 @@ class Peer:
         self.tokens = 0.0  ##< Pixels that may be sent now.
         self.last_emit: float | None = None  ##< Time of the last tick.
 
-        self.state = "hello" if initiator else "listen"  ##< Connection state.
+        ## Connection state.
+        self.state = ("hello" if region is not None else "probe") if initiator else "listen"
         self.start_time: float | None = None  ##< Time of the first tick.
         self.state_time = 0.0  ##< Time the current handshake step began.
         self.last_boot_check = -BOOTSTRAP_CHECK  ##< Time of the last handshake read.
@@ -620,7 +657,7 @@ class Peer:
         self.hello_body = b""  ##< HELLO body this session is based on.
         self.handshake_hash = b""  ##< H.
         self.held: list[OutFrame] = []  ##< Held frames of the handshake.
-        self.answered_nonce = b""  ##< Nonce of the HELLO last answered.
+        self.answered: set[bytes] = set()  ##< Nonces of the HELLOs answered.
         self.refused: set[bytes] = set()  ##< Keys already reported as refused.
         self.warned_encryption = False  ##< Encryption request reported.
         self.close_time: float | None = None  ##< Time CLOSE was sent or received.
@@ -666,6 +703,13 @@ class Peer:
             if position >= PIXELS:
                 continue
             mirror[3 * position:3 * position + 3] = data[i + 3:i + 6]
+            if self.probe:
+                test = self.probe.get(position)
+                if test is not None:
+                    if data[i + 3:i + 6] == test[0]:
+                        test[2] = True
+                    elif test[2]:
+                        test[3] = True
             own = self.own.get(position)
             if own is not None:
                 self._seen(own[0], own[1], data[i + 3:i + 6], now)
@@ -742,7 +786,9 @@ class Peer:
         """
         if self.start_time is None:
             self.start_time = self.state_time = now
-            if self.initiator:
+            if self.state == "probe":
+                self._start_probe()
+            elif self.initiator:
                 self._send_hello(now)
         if not self.finished:
             self._timers(now)
@@ -766,6 +812,12 @@ class Peer:
 
     def _next_pixel(self, now: float) -> Pixel | None:
         """Return the next pixel to send: a repair first, then frame slots."""
+        if self.state == "probe":
+            if not self.probe_queue:
+                return None
+            position = self.probe_queue.popleft()
+            self.probe_last = now
+            return position, self.probe[position][0]
         while self.repairs:
             frame, slot = self.repairs.popleft()
             frame.queued[slot] = False
@@ -875,6 +927,10 @@ class Peer:
 
     def _timers(self, now: float) -> None:
         """Run handshake, retransmission and connection timers."""
+        if self.state == "probe":
+            if not self.probe_queue and now - self.probe_last >= PROBE_WAIT:
+                self._choose_region(now)
+            return
         if self.state == "hello" and now - self.state_time >= HELLO_REFRESH:
             self._send_hello(now)
         if self.state in ("hello", "auth") and now - self.start_time >= HANDSHAKE_TIMEOUT:
@@ -973,6 +1029,89 @@ class Peer:
             self._retire(frame)
         self.held.clear()
 
+    # ----- region ----------------------------------------------------------
+
+    def _set_region(self, region: Region) -> None:
+        """Use a region for the handshake and the session."""
+        self.region = region
+        self.boot_out = OutStream(PositionStream(self.boot, self.out_direction, region))
+        self.boot_in = PositionStream(self.boot, 1 - self.out_direction, region)
+        self._watch_bootstrap()
+
+    def _watch_bootstrap(self) -> None:
+        """Collect the positions of the handshake frames to read."""
+        watch: set[int] = set()
+        for stream in self.hello_streams.values():
+            watch.update(stream.frame(0))
+        if self.boot_in is not None:
+            watch.update(self.boot_in.frame(0))
+            watch.update(self.boot_in.frame(1))
+        self.boot_watch = watch
+
+    def _start_probe(self) -> None:
+        """Queue test pixels in every cell of the grid (spec 10.3)."""
+        rng = random.Random(os.urandom(16))
+        cell_width, cell_height = WIDTH // GRID_COLUMNS, HEIGHT // GRID_ROWS
+        for row in range(GRID_ROWS):
+            for column in range(GRID_COLUMNS):
+                placed = 0
+                while placed < PROBE_PER_CELL:
+                    x = column * cell_width + rng.randrange(cell_width)
+                    y = row * cell_height + rng.randrange(cell_height)
+                    position = y * WIDTH + x
+                    if position in self.probe:
+                        continue
+                    current = bytes(self.mirror[3 * position:3 * position + 3])
+                    colour = current
+                    while colour == current:
+                        colour = rng.randbytes(3)
+                    self.probe[position] = [colour, (column, row), False, False]
+                    self.probe_queue.append(position)
+                    placed += 1
+        self.log(f"Testing {len(self.probe)} pixels for guarded areas.")
+
+    def _choose_region(self, now: float) -> None:
+        """Pick the region whose test pixels fared best, then send HELLO."""
+        cells: dict[tuple[int, int], list[int]] = {}
+        reverted = lost = 0
+        for _, cell, appeared, was_reverted in self.probe.values():
+            counts = cells.setdefault(cell, [0, 0])
+            counts[0] += 1
+            if was_reverted or not appeared:
+                counts[1] += 1
+            reverted += was_reverted
+            lost += not appeared
+        total = len(self.probe)
+        cell_width, cell_height = WIDTH // GRID_COLUMNS, HEIGHT // GRID_ROWS
+
+        def score(region: Region) -> float:
+            x0, y0, width, height = region
+            inside = [counts for (column, row), counts in cells.items()
+                      if x0 <= column * cell_width < x0 + width
+                      and y0 <= row * cell_height < y0 + height]
+            return sum(c[1] for c in inside) / max(1, sum(c[0] for c in inside))
+
+        scores = [(score(region), region) for region in candidate_regions()]
+        best = min(value for value, _ in scores)
+        value, region = next(item for item in scores if item[0] <= best + PROBE_MARGIN)
+        self.log(f"Guard test: {reverted} of {total} test pixels painted back, "
+                 f"{lost} never appeared; using region {region_text(region)} "
+                 f"({100 * value:.0f}% bad, whole canvas {100 * scores[0][0]:.0f}%).")
+        if lost > total // 2:
+            self.log("Most test pixels never appeared: pings from this network may be "
+                     "blocked or rate limited.")
+        if self.verbose:
+            self.log("Bad test pixels per cell, % (columns of "
+                     f"{cell_width} px, rows of {cell_height} px):")
+            for row in range(GRID_ROWS):
+                self.log("  " + " ".join(
+                    f"{100 * cells[(column, row)][1] // max(1, cells[(column, row)][0]):3d}"
+                    for column in range(GRID_COLUMNS)))
+        self.probe = {}
+        self._set_region(region)
+        self.state = "hello"
+        self._send_hello(now)
+
     # ----- handshake -------------------------------------------------------
 
     def _send_hello(self, now: float) -> None:
@@ -1003,17 +1142,48 @@ class Peer:
             if decoded and decoded[0] == HELLO_REPLY:
                 self._on_reply(decoded[2], now)
         elif not self.initiator and self.state in ("listen", "replied"):
-            decoded = self._read(self.boot_in, 0)
-            if decoded and decoded[0] == HELLO:
-                self._on_hello(decoded[2], now)
+            newest = None
+            for region, stream in self.hello_streams.items():
+                decoded = self._read(stream, 0)
+                if decoded and decoded[0] == HELLO:
+                    fields = self._hello_fields(decoded[2], region)
+                    if fields is not None and (newest is None or fields[0] > newest[0]):
+                        newest = (fields[0], decoded[2], region)
+            if newest is not None:
+                self._on_hello(newest[1], newest[2], now)
             if self.state == "replied":
                 decoded = self._read(self.boot_in, 1)
                 if decoded and decoded[0] == AUTH:
                     self._on_auth(decoded[2], now)
 
-    def _parameters_match(self, version: int, size: int, region: tuple) -> bool:
+    def _parameters_match(self, version: int, size: int, region: tuple,
+                          expected: Region | None) -> bool:
         """Check the version, frame size and region of a handshake message."""
-        return version == VERSION and size == FRAME_PIXELS and tuple(region) == self.region
+        return version == VERSION and size == FRAME_PIXELS and tuple(region) == expected
+
+    def _hello_fields(self, body: bytes, region: Region) -> tuple[int, bytes] | None:
+        """Return the timestamp and nonce of a HELLO that may be answered.
+
+        @param body HELLO body.
+        @param region Region the HELLO was read in; it must name that region.
+        @return `(timestamp, nonce)`, or None to ignore the HELLO.
+        """
+        try:
+            fields = struct.unpack(HELLO_FORMAT, body)
+        except struct.error:
+            return None
+        version, caps, size, _, x0, y0, width, height, stamp, nonce, _ = fields
+        if nonce in self.answered or abs(self.wall() - stamp) > HELLO_MAX_AGE:
+            return None
+        if not self._parameters_match(version, size, (x0, y0, width, height), region):
+            return None
+        if caps & 1:
+            if not self.warned_encryption:
+                self.warned_encryption = True
+                self.log("Peer asks for encryption (phase 2), which is not "
+                         "implemented yet; ignored.")
+            return None
+        return stamp, nonce
 
     def _refuse(self, raw_key: bytes, what: str) -> None:
         """Report a refused key, once per key."""
@@ -1021,23 +1191,17 @@ class Peer:
             self.refused.add(raw_key)
             self.log(f"Refused {what} from unknown key {raw_fingerprint(raw_key)}.")
 
-    def _on_hello(self, body: bytes, now: float) -> None:
-        """Answer a valid HELLO with a HELLO-REPLY (responder)."""
-        try:
-            fields = struct.unpack(HELLO_FORMAT, body)
-        except struct.error:
-            return
-        version, caps, size, _, x0, y0, width, height, stamp, nonce, _ = fields
-        if nonce == self.answered_nonce or abs(self.wall() - stamp) > HELLO_MAX_AGE:
-            return
-        if not self._parameters_match(version, size, (x0, y0, width, height)):
-            return
-        if caps & 1:
-            if not self.warned_encryption:
-                self.warned_encryption = True
-                self.log("Peer asks for encryption (phase 2), which is not "
-                         "implemented yet; ignored.")
-            return
+    def _on_hello(self, body: bytes, region: Region, now: float) -> None:
+        """Answer a valid HELLO with a HELLO-REPLY (responder).
+
+        @param body HELLO body, checked with `_hello_fields()`.
+        @param region Region the HELLO was read in.
+        @param now Monotonic time.
+        """
+        nonce = struct.unpack(HELLO_FORMAT, body)[9]
+        self._release_held()
+        if region != self.region:
+            self._set_region(region)
         self.hello_body = body
         reply = struct.pack(
             REPLY_FORMAT, VERSION, 0, FRAME_PIXELS, int(self.rate),
@@ -1045,13 +1209,13 @@ class Peer:
         )
         self.handshake_hash = self._hash(reply)
         signature = self.key.sign(b"pixelTransfer responder" + self.handshake_hash)
-        self._release_held()
         self.held.append(self._send_frame(
             self.boot_out, Message(HELLO_REPLY, reply + signature, held=True), now, index=0
         ))
-        self.answered_nonce = nonce
+        self.answered.add(nonce)
         self.state, self.state_time = "replied", now
-        self.log("Connection request received; replied.")
+        where = f" in region {region_text(region)}" if len(self.hello_streams) > 1 else ""
+        self.log(f"Connection request received{where}; replied.")
 
     def _on_reply(self, body: bytes, now: float) -> None:
         """Check a HELLO-REPLY and answer with AUTH (initiator)."""
@@ -1062,7 +1226,8 @@ class Peer:
             return
         signature = body[size:size + 64]
         version, caps, frame_size, _, x0, y0, width, height, _, _, responder_key = fields
-        if not self._parameters_match(version, frame_size, (x0, y0, width, height)) or caps & 1:
+        if (not self._parameters_match(version, frame_size, (x0, y0, width, height),
+                                       self.region) or caps & 1):
             return
         handshake_hash = self._hash(body[:size])
         if responder_key != self.peer_key:
@@ -1723,8 +1888,10 @@ def log_line(text: str) -> None:
 
 # ----- command line --------------------------------------------------------
 
-def parse_region(text: str) -> Region:
-    """Parse `X,Y,W,H` for argparse."""
+def parse_region(text: str) -> Region | None:
+    """Parse `X,Y,W,H`, or `auto` for None, for argparse."""
+    if text == "auto":
+        return None
     try:
         values = tuple(int(part) for part in text.split(","))
     except ValueError:
@@ -1738,7 +1905,7 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """Run `listen` or `send`."""
     if args.encrypt:
         parser.error("encryption (phase 2) is not implemented yet")
-    problem = check_region(args.region)
+    problem = check_region(args.region) if args.region is not None else None
     if problem:
         parser.error(problem)
     if not 0 <= args.repairs <= 20:
@@ -1831,9 +1998,10 @@ def main(argv: list[str] | None = None) -> int:
                          default=Path.home() / ".pixelpings" / "id_ed25519",
                          help="own private key (default: ~/.pixelpings/id_ed25519)")
         sub.add_argument("--peer-key", type=Path, required=True, help="the peer's public key file")
-        sub.add_argument("--region", type=parse_region, default=(0, 0, WIDTH, HEIGHT),
-                         help="canvas region X,Y,W,H, the same on both sides "
-                         "(default: the whole canvas)")
+        sub.add_argument("--region", type=parse_region, default=None,
+                         help="canvas region X,Y,W,H, the same on both sides, or "
+                         "auto: the sender tests the canvas and picks the least "
+                         "guarded region, the listener finds it (default: auto)")
         sub.add_argument("--rate", type=float, default=DEFAULT_RATE,
                          help=f"pixels per second, at most {MAX_RATE:g} "
                          f"(default: {DEFAULT_RATE:g})")

@@ -73,7 +73,7 @@ are files; the tool takes their paths as arguments (section 8).
 | Seed | Seed file, the same on both sides | Determines where the handshake pixels are, and in phase 1 also the data pixels. `seedgen` creates one with 256 random bits. |
 | Own key pair | Private key file of each peer | Proves the peer's identity. |
 | Peer's public key | Public key file of the other peer | The only key a peer accepts, as with an entry in SSH's `known_hosts`. |
-| Region (optional) | None: an option | The part of the canvas to use. The default is the whole canvas. It must be the same on both sides, because the handshake positions depend on it. |
+| Region (optional) | None: an option | The part of the canvas to use. By default the sender chooses it from a fixed list of candidates and the receiver finds it (section 11.4). A fixed region must be the same on both sides, because the handshake positions depend on it. |
 
 ## 5. Use cases
 
@@ -145,7 +145,8 @@ are files; the tool takes their paths as arguments (section 8).
 | `--key FILE` | Own private key. Default `~/.pixelpings/id_ed25519`. |
 | `--peer-key FILE` | The peer's public key. Required. |
 
-Common options: `--region X,Y,W,H`, `--rate PX_PER_S` (at most 100, default
+Common options: `--region X,Y,W,H` or `--region auto` (the default, section
+11.4), `--rate PX_PER_S` (at most 100, default
 95), `--server URL`. `listen --encrypt` refuses connections that do not use
 phase 2.
 
@@ -288,6 +289,37 @@ for block = 0, 1, 2, ...:
 
 H is the handshake hash (section 16.3). Each stream numbers its frames
 from 0, independently per direction.
+
+### 11.4 Choosing the region
+
+A canvas may be guarded: someone's repair loop paints back every change,
+often within the same 100 ms batch. A frame in such an area can never be
+read, however often it is repaired. Guards usually cover only part of the
+canvas, so the initiator can choose a region that is not guarded.
+
+**Candidates.** The region is one of 13 candidates, in this order of
+preference: the whole canvas; 4 horizontal bands of 1920 x 270 (y = 0, 270,
+540, 810); 8 vertical strips of 240 x 1080 (x = 0, 240, ..., 1680). Each has
+at least the minimum of 131,072 pixels.
+
+**Guard test (initiator).** Before HELLO, the initiator paints 12 test
+pixels at random places in each cell of an 8 x 4 grid (the strips crossed
+with the bands): 384 pixels, about 4 s at 95 px/s. Each gets a colour that
+differs from the pixel's current colour. It then watches for 2 s more. A
+test pixel is **bad** if it never appeared, or if it appeared and was
+changed afterwards. The score of a candidate is the share of bad test
+pixels in the cells it covers. The initiator takes the lowest score, and
+then the first candidate in the order above whose score is at most 5
+percentage points higher, so that a larger region wins a near tie.
+
+**Finding the HELLO (responder).** The responder reads bootstrap frame 0 of
+direction 0 in all 13 candidates, 832 positions. The HELLO names its region
+(section 16.1), and the responder accepts it only in the region it names.
+It answers in that region, and the session uses it. If it reads more than
+one valid HELLO, it answers the newest. It answers each nonce only once.
+
+With `--region X,Y,W,H` there is no guard test and the responder reads only
+that region; both sides must then give the same region.
 
 ## 12. Frames
 
@@ -473,7 +505,8 @@ also proves that the responder derived the same keys.
 
 1. The initiator paints HELLO and holds it. Every 30 s it replaces it with a
    new one (new timestamp and nonce).
-2. The responder reads bootstrap frame 0 of direction 0 every second. It
+2. The responder reads bootstrap frame 0 of direction 0 every second, in
+   every candidate region unless the region is fixed (section 11.4). It
    accepts a HELLO whose timestamp is at most 60 s old and whose parameters
    it supports. It ignores a HELLO with a nonce it has already answered.
 3. The responder paints HELLO-REPLY and holds it.
@@ -628,6 +661,7 @@ control characters and a leading dot. If the name is empty, it uses
 | Send window W, receiver look-ahead | 128 frames |
 | Position reuse exclusion U | 16,384 positions (256 frames) |
 | Minimum region | 131,072 px |
+| Guard test | 12 test pixels per cell of an 8 x 4 grid, watched 2 s more; 5-point margin |
 | Echo check | 500 ms after sending, at most 2 repairs |
 | Held frame check | every 2 s |
 | ACK interval | at most one every 2 s |
@@ -656,7 +690,8 @@ scattered noise at a steady rate.
 over other people's work. For this proof of concept that is accepted: the
 canvas is a hostile environment in which every image is painted over, and
 the protocol is designed to work in it. A quiet region (see the heatmap in
-the readme) gives fewer damaged frames, but is not required.
+the readme) gives fewer damaged frames; a guarded one cannot be used at
+all, which is why the initiator tests the canvas first (section 11.4).
 
 ## 21. Extensions (not in version 1)
 

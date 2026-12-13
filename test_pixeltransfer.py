@@ -24,17 +24,20 @@ class FakeCanvas:
     one batch per tick. A share of the canvas can be guarded, like artwork
     kept by a repair loop such as keep_image.py: the loop checks each guarded
     pixel every `interval` seconds, at its own phase, and paints back any
-    change. The default interval is one batch.
+    change. The default interval is one batch. A guarded rectangle is kept
+    by a loop that paints back every change in the same batch.
     """
 
     BACKGROUND = bytes((0x0B, 0x10, 0x26))
 
     def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0,
-                 guarded: float = 0.0, interval: float = pt.TICK) -> None:
+                 guarded: float = 0.0, interval: float = pt.TICK,
+                 guard_rect: tuple[int, int, int, int] | None = None) -> None:
         self.rng = random.Random(seed)
         self.loss = loss
         self.overwrite = overwrite
         self.interval = interval
+        self.guard_rect = guard_rect
         self.phase = {
             position: self.rng.random() * interval
             for position in self.rng.sample(range(pt.PIXELS), int(guarded * pt.PIXELS))
@@ -61,13 +64,22 @@ class FakeCanvas:
             if self.rng.random() < self.loss:
                 continue
             phase = self.phase.get(position)
-            if phase is not None and position not in self.dirty:
+            if phase is None and self.in_guard_rect(position):
+                self.dirty.setdefault(position, now)
+            elif phase is not None and position not in self.dirty:
                 scans = int((now - phase) // self.interval) + 1
                 self.dirty[position] = max(phase + scans * self.interval, now + pt.TICK / 2)
             self.set(position, colour)
             if self.rng.random() < self.overwrite:
                 self.noise.append(position)
         self.buckets[sender] = (tokens, now)
+
+    def in_guard_rect(self, position: int) -> bool:
+        if self.guard_rect is None:
+            return False
+        x0, y0, width, height = self.guard_rect
+        x, y = position % pt.WIDTH, position // pt.WIDTH
+        return x0 <= x < x0 + width and y0 <= y < y0 + height
 
     def flush(self, now: float) -> bytes:
         for position, due in list(self.dirty.items()):
@@ -102,7 +114,9 @@ class TransferSetup:
     """Two peers with fresh keys, a sender directory and a receiver directory."""
 
     def __init__(self, files: dict[str, bytes], wrong_key: bool = False,
-                 existing: dict[str, bytes] | None = None) -> None:
+                 existing: dict[str, bytes] | None = None,
+                 region: object = (0, 0, pt.WIDTH, pt.HEIGHT),
+                 listen_region: object = None) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.source = root / "source"
@@ -121,10 +135,12 @@ class TransferSetup:
         self.sender = pt.Peer(
             True, SEED, key_a, pt.public_raw(key_b.public_key()),
             files=[self.source / name for name in files],
-            log=lambda text: self.logs.append("A " + text), wall=wall, verbose=True,
+            region=region, log=lambda text: self.logs.append("A " + text), wall=wall,
+            verbose=True,
         )
         self.receiver = pt.Peer(
             False, SEED, key_b, pt.public_raw(expected_a.public_key()),
+            region=region if listen_region is None else listen_region,
             download_dir=self.target, log=lambda text: self.logs.append("B " + text),
             wall=wall,
         )
@@ -352,6 +368,53 @@ class SimulatedTransferTests(unittest.TestCase):
         kind, value = events.get_nowait()
         self.assertEqual(kind, "error")
         self.assertIn("IncompleteRead", value)
+
+    def test_candidate_regions_are_valid(self) -> None:
+        regions = pt.candidate_regions()
+        self.assertEqual(len(regions), 1 + pt.GRID_ROWS + pt.GRID_COLUMNS)
+        self.assertEqual(regions[0], (0, 0, pt.WIDTH, pt.HEIGHT))
+        for region in regions:
+            self.assertIsNone(pt.check_region(region), region)
+
+    def test_sender_picks_the_unguarded_strip(self) -> None:
+        # Everything left of x = 1680 is painted back at once, so a frame
+        # there can never be read; only the right-hand strip is usable.
+        data = os.urandom(3000)
+        setup = TransferSetup({"auto.bin": data}, region=None)
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(5, guard_rect=(0, 0, 1680, pt.HEIGHT)), 600)
+        strip = (1680, 0, 240, pt.HEIGHT)
+        self.assertEqual(setup.sender.exit_code, 0, setup.logs)
+        self.assertEqual(setup.sender.region, strip)
+        self.assertEqual(setup.receiver.region, strip)
+        self.assertEqual((setup.target / "auto.bin").read_bytes(), data)
+        self.assertTrue(any("using region 1680,0,240,1080" in line for line in setup.logs),
+                        setup.logs)
+
+    def test_sender_picks_a_band(self) -> None:
+        data = os.urandom(1000)
+        setup = TransferSetup({"band.bin": data}, region=None)
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(6, guard_rect=(0, 0, pt.WIDTH, 810)), 600)
+        self.assertEqual(setup.sender.region, (0, 810, pt.WIDTH, 270), setup.logs)
+        self.assertEqual((setup.target / "band.bin").read_bytes(), data)
+
+    def test_quiet_canvas_uses_the_whole_canvas(self) -> None:
+        data = os.urandom(1000)
+        setup = TransferSetup({"quiet.bin": data}, region=None)
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(8), 600)
+        self.assertEqual(setup.sender.region, (0, 0, pt.WIDTH, pt.HEIGHT))
+        self.assertEqual((setup.target / "quiet.bin").read_bytes(), data)
+
+    def test_listener_with_a_fixed_region_ignores_other_regions(self) -> None:
+        # The sender chooses the strip; a listener fixed on the whole canvas
+        # never sees its HELLO.
+        setup = TransferSetup({"x.bin": b"x"}, region=None,
+                              listen_region=(0, 0, pt.WIDTH, pt.HEIGHT))
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(5, guard_rect=(0, 0, 1680, pt.HEIGHT)), 60)
+        self.assertEqual(setup.receiver.state, "listen")
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)

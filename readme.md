@@ -381,8 +381,16 @@ simulation this lets transfers win against repair loops that check every few
 seconds. Received files are
 written as `<name>.part` and renamed only when their SHA-256 hash matches
 the one the sender signed. Existing files are not replaced unless `listen`
-gets `--overwrite`. `--region X,Y,W,H` limits the transfer to part of the
-canvas; both parties must give the same region.
+gets `--overwrite`.
+
+Parts of the canvas may be guarded by repair loops that paint back every
+change at once; no frame survives there. So the sender first paints 384
+test pixels spread over an 8 x 4 grid, watches which are painted back, and
+picks the least guarded of 13 candidate regions: the whole canvas, 4
+horizontal bands or 8 vertical strips. The receiver looks for the
+connection request in all of them. `-v` shows the share of bad test pixels
+per grid cell. `--region X,Y,W,H` fixes the region instead; both parties
+must then give the same one.
 
 The tool sends pings through an unprivileged ICMPv6 socket if the system
 allows it (the user's group must be in `net.ipv4.ping_group_range`), else
@@ -435,6 +443,16 @@ pings, but painted nothing, even at 5 px/s, and the block covered every
 host in that /64. It ended within an hour. The other /64, which had sent
 much less, was not affected. Until the trigger is known, keep transfers
 from one /64 to a few minutes.
+
+The next day the canvas was fully painted and largely guarded: about half
+of any test pixels were painted back within seconds, and a transfer over
+the whole canvas stalled at its first frame, with about 30 of 64 pixels
+painted over each time. Only the right-hand strip (x 1680 to 1919) was
+almost free. There, 10 kB at 50 px/s arrived intact in 80 s, 125 bytes/s
+(91% of the maximum at that rate), with no frames resent, both with 2 and
+with 6 repairs per pixel. With the automatic choice, the sender's guard
+test found 55% bad test pixels over the whole canvas and 8% in that strip,
+chose the strip, and the transfer again needed no resends.
 
 ## Contributing
 
