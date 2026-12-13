@@ -216,6 +216,17 @@ still cheap.
 The sending rate limits the throughput, not the reading. The 10 Hz updates
 only add up to 100 ms of delay.
 
+### 9.4 A blocked /64
+
+The server may ignore every ping from a /64 for a while: it still answers
+the pings, but paints nothing. This is not documented; in live tests it
+happened after about 15,000 to 25,000 pixels from one /64 and lasted up to
+an hour. Retransmissions cannot help, so a peer stops with a clear error
+when none of the pixels it watches (test pixels, reliable session frames
+and held frames) appeared for 20 s, while at least 300 of them were sent
+and the live feed showed other changes in the last 5 s. The initiator also
+stops if none of its guard test pixels appeared (section 11.4).
+
 ## 10. Capacity
 
 A pixel holds 24 bits: **3 bytes**, one for each of red, green and blue. The
@@ -661,6 +672,7 @@ control characters and a leading dot. If the name is empty, it uses
 | Send window W, receiver look-ahead | 128 frames |
 | Position reuse exclusion U | 16,384 positions (256 frames) |
 | Minimum region | 131,072 px |
+| Blocked /64 | none of at least 300 watched pixels appeared in 20 s, feed alive |
 | Guard test | 12 test pixels per cell of an 8 x 4 grid, watched 2 s more; 5-point margin |
 | Echo check | 500 ms after sending, at most 2 repairs |
 | Held frame check | every 2 s |

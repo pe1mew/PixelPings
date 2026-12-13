@@ -32,12 +32,14 @@ class FakeCanvas:
 
     def __init__(self, seed: int, loss: float = 0.0, overwrite: float = 0.0,
                  guarded: float = 0.0, interval: float = pt.TICK,
-                 guard_rect: tuple[int, int, int, int] | None = None) -> None:
+                 guard_rect: tuple[int, int, int, int] | None = None,
+                 blocked: dict[int, float] | None = None) -> None:
         self.rng = random.Random(seed)
         self.loss = loss
         self.overwrite = overwrite
         self.interval = interval
         self.guard_rect = guard_rect
+        self.blocked = blocked or {}  # sender -> time from which its pings are ignored
         self.phase = {
             position: self.rng.random() * interval
             for position in self.rng.sample(range(pt.PIXELS), int(guarded * pt.PIXELS))
@@ -61,6 +63,8 @@ class FakeCanvas:
                 self.dropped += 1
                 continue
             tokens -= 1
+            if now >= self.blocked.get(sender, float("inf")):
+                continue
             if self.rng.random() < self.loss:
                 continue
             phase = self.phase.get(position)
@@ -415,6 +419,34 @@ class SimulatedTransferTests(unittest.TestCase):
         self.addCleanup(setup.close)
         setup.run(FakeCanvas(5, guard_rect=(0, 0, 1680, pt.HEIGHT)), 60)
         self.assertEqual(setup.receiver.state, "listen")
+
+    def test_blocked_sender_stops_with_a_clear_message(self) -> None:
+        # The server starts ignoring the sender's /64 in the middle of a
+        # transfer, while other people keep painting.
+        setup = TransferSetup({"big.bin": os.urandom(30000)})
+        self.addCleanup(setup.close)
+        stopped: list[float] = []
+        log = setup.sender.log
+
+        def timed_log(text: str) -> None:
+            if text.startswith("Error"):
+                stopped.append(setup.clock[0])
+            log(text)
+
+        setup.sender.log = timed_log
+        setup.run(FakeCanvas(9, overwrite=0.01, blocked={0: 60.0}), 600)
+        self.assertEqual(setup.sender.exit_code, 1)
+        self.assertLess(stopped[0], 60.0 + pt.BLOCK_SECONDS + 5, setup.logs)
+        self.assertTrue(any("ignores pings from this /64" in line for line in setup.logs),
+                        setup.logs)
+
+    def test_blocked_from_the_start_fails_at_the_guard_test(self) -> None:
+        setup = TransferSetup({"x.bin": b"x"}, region=None)
+        self.addCleanup(setup.close)
+        setup.run(FakeCanvas(9, overwrite=0.01, blocked={0: 0.0}), 60)
+        self.assertEqual(setup.sender.exit_code, 1)
+        self.assertTrue(any("none of the test pixels appeared" in line
+                            for line in setup.logs), setup.logs)
 
     def test_unknown_key_is_refused(self) -> None:
         setup = TransferSetup({"secret.bin": b"data"}, wrong_key=True)

@@ -392,6 +392,11 @@ connection request in all of them. `-v` shows the share of bad test pixels
 per grid cell. `--region X,Y,W,H` fixes the region instead; both parties
 must then give the same one.
 
+If the server ignores the sender's /64, nothing it paints appears. The
+sender then stops with an error that says so: at the guard test if none of
+the test pixels appeared, or later once none of its pixels appeared for
+20 s while the live feed showed other changes.
+
 The tool sends pings through an unprivileged ICMPv6 socket if the system
 allows it (the user's group must be in `net.ipv4.ping_group_range`), else
 through a raw socket (as root), else with `fping`.
@@ -452,7 +457,12 @@ almost free. There, 10 kB at 50 px/s arrived intact in 80 s, 125 bytes/s
 (91% of the maximum at that rate), with no frames resent, both with 2 and
 with 6 repairs per pixel. With the automatic choice, the sender's guard
 test found 55% bad test pixels over the whole canvas and 8% in that strip,
-chose the strip, and the transfer again needed no resends.
+chose the strip, and the transfer again needed no resends. A 100 kB
+transfer, which needs about 40,000 pixels, ran into the block again after
+about 2.5 minutes. Counting all pixels sent from the /64 before each of the
+three blocks gives about 25,000, 16,000 and 22,000, over 5 to 43 minutes,
+which suggests a limit on pixels per /64 over an hour or more rather than
+on the rate; 10 kB (about 4,500 pixels) is a practical size for now.
 
 ## Contributing
 

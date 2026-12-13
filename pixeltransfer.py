@@ -119,6 +119,9 @@ GRID_ROWS = 4  ##< Rows of the guard test grid; also the horizontal bands.
 PROBE_PER_CELL = 12  ##< Test pixels per grid cell.
 PROBE_WAIT = 2.0  ##< Seconds to watch after the last test pixel.
 PROBE_MARGIN = 0.05  ##< Share of bad test pixels by which a larger region may lose.
+BLOCK_SECONDS = 20.0  ##< Seconds in which none of our pixels appeared ...
+BLOCK_PIXELS = 300  ##< ... while at least this many were sent: this /64 is ignored.
+FEED_ALIVE = 5.0  ##< Seconds since the last live-feed change for the feed to count as alive.
 
 HELLO = 1  ##< Frame type: connection request.
 HELLO_REPLY = 2  ##< Frame type: answer to HELLO, with the responder's identity.
@@ -675,6 +678,9 @@ class Peer:
         ## Positions of reliable session frames and held frames -> (frame, slot).
         self.own: dict[int, tuple[OutFrame, int]] = {}
         self.latencies: list[float] = []  ##< Seconds until own pixels appeared.
+        self.unseen_since: float | None = None  ##< First send since own pixels last appeared.
+        self.unseen_count = 0  ##< Watched pixels sent since own pixels last appeared.
+        self.last_feed = 0.0  ##< Time of the last live-feed change.
 
     # ----- input -----------------------------------------------------------
 
@@ -695,6 +701,8 @@ class Peer:
         @param now Monotonic time.
         """
         table = self.session_in.table if self.session_in else {}
+        if data:
+            self.last_feed = now
         touched: set[int] = set()
         boot_touched = False
         mirror = self.mirror
@@ -708,6 +716,7 @@ class Peer:
                 if test is not None:
                     if data[i + 3:i + 6] == test[0]:
                         test[2] = True
+                        self._appeared()
                     elif test[2]:
                         test[3] = True
             own = self.own.get(position)
@@ -732,11 +741,38 @@ class Peer:
         if colour == frame.colours[slot]:
             if not frame.seen[slot]:
                 frame.seen[slot] = True
+                self._appeared()
                 sent = frame.first_sent[slot]
                 if sent is not None and len(self.latencies) < MAX_LATENCY_SAMPLES:
                     self.latencies.append(now - sent)
         elif frame.seen[slot]:
             self._queue_repair(frame, slot)
+
+    def _appeared(self) -> None:
+        """Note that one of our watched pixels appeared in the live feed."""
+        self.unseen_since = None
+        self.unseen_count = 0
+
+    def _watched_sent(self, now: float) -> None:
+        """Note that a pixel whose appearance is watched was sent."""
+        if self.unseen_since is None:
+            self.unseen_since = now
+        self.unseen_count += 1
+
+    def _check_blocked(self, now: float) -> None:
+        """Stop if the server ignores our pings (spec 9.4).
+
+        None of our watched pixels appeared for BLOCK_SECONDS, although at
+        least BLOCK_PIXELS were sent and the live feed shows other changes.
+        """
+        if (self.unseen_since is not None and self.unseen_count >= BLOCK_PIXELS
+                and now - self.unseen_since >= BLOCK_SECONDS
+                and now - self.last_feed < FEED_ALIVE):
+            self._fail(
+                f"none of the last {self.unseen_count} pixels sent appeared on the canvas "
+                f"in {now - self.unseen_since:.0f} s, while the live feed shows other "
+                "changes: the server ignores pings from this /64 (rate limit or block). "
+                "Try again later, or from another network.")
 
     def _queue_repair(self, frame: OutFrame, slot: int) -> None:
         """Queue a slot for repainting, if it may still be repaired."""
@@ -791,6 +827,8 @@ class Peer:
             elif self.initiator:
                 self._send_hello(now)
         if not self.finished:
+            self._check_blocked(now)
+        if not self.finished:
             self._timers(now)
         self._run_checks(now)
         return self._emit(now)
@@ -817,6 +855,7 @@ class Peer:
                 return None
             position = self.probe_queue.popleft()
             self.probe_last = now
+            self._watched_sent(now)
             return position, self.probe[position][0]
         while self.repairs:
             frame, slot = self.repairs.popleft()
@@ -835,6 +874,8 @@ class Peer:
 
     def _sent(self, frame: OutFrame, slot: int, now: float) -> Pixel:
         """Record that a slot is sent and schedule its echo check."""
+        if not frame.seen[slot] and self.own.get(frame.pixels[slot], (None,))[0] is frame:
+            self._watched_sent(now)
         frame.last_sent = now
         if frame.first_sent[slot] is None:
             frame.first_sent[slot] = now
@@ -1097,6 +1138,11 @@ class Peer:
         self.log(f"Guard test: {reverted} of {total} test pixels painted back, "
                  f"{lost} never appeared; using region {region_text(region)} "
                  f"({100 * value:.0f}% bad, whole canvas {100 * scores[0][0]:.0f}%).")
+        if lost == total:
+            self._fail("none of the test pixels appeared on the canvas: the server "
+                       "ignores pings from this /64 (rate limit or block). Try again "
+                       "later, or from another network.")
+            return
         if lost > total // 2:
             self.log("Most test pixels never appeared: pings from this network may be "
                      "blocked or rate limited.")
