@@ -30,11 +30,12 @@
 ##    to the number of visible pixels.
 ## 5. `batches()` groups addresses into chunks of at most 500. For each chunk,
 ##    `send_addresses()` starts `fping` with IPv6 mode, one ping per address,
-##    a 10 ms interval, and a 100 ms timeout. The progress bar is updated after
-##    each chunk and reports submitted addresses, not successful replies.
-##    With several `--source` addresses, the chunks are spread over them in
-##    turn, and one `fping` per source runs at the same time: each source's
-##    /64 has its own rate limit of 100 pings per second.
+##    an interval that keeps it at `--rate` pings per second (default 50,
+##    half the server's limit), and a 100 ms timeout. The progress bar is
+##    updated after each chunk and reports submitted addresses, not successful
+##    replies. With several `--source` addresses, the chunks are spread over
+##    them in turn, and one `fping` per source runs at the same time: each
+##    source's /64 has its own rate limit of 100 pings per second.
 ## 6. The script prints the total submitted count. Batches that `fping` marks
 ##    unreachable are summarized as a warning; other nonzero exit statuses
 ##    and input or process errors are reported as command-line errors.
@@ -55,8 +56,12 @@
 ##    are wrong. It skips the first full painting: it sends only the pixels
 ##    the snapshot shows wrong, then every pixel as soon as the feed shows it
 ##    painted over. A pixel still wrong `RESEND_AFTER` seconds after it was
-##    sent goes out again, through the next source. It prints a summary at
-##    most every `REPORT_S` seconds, and warns when pixels are painted over
+##    sent goes out again, through the next source. Each round sends at most
+##    one batch per source. A `SourceGuard` notes which source sent each
+##    pixel: when none of a source's pixels appear for `BLOCK_SECONDS`, the
+##    server ignores its /64, and the source rests for `BLOCK_REST_S` (longer
+##    after each further block) while the others go on. It prints a summary
+##    at most every `REPORT_S` seconds, and warns when pixels are painted over
 ##    again and again, the sign of another repair loop in the same place.
 ##
 ## @par Pixel address encoding
@@ -90,7 +95,8 @@ PREFIX = "2001:678:ed0:1225"  ##< IPv6 address prefix used by Pixelpings.
 WIDTH = 1920  ##< Canvas width in pixels.
 HEIGHT = 1080  ##< Canvas height in pixels.
 BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
-PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
+MAX_RATE = 100  ##< The server's rate limit per sending /64, in pixels per second.
+DEFAULT_RATE = 50  ##< Default pixels per second from each source: half the limit.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
 FETCH_TIMEOUT_S = 15  ##< Canvas snapshot download timeout, in seconds.
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Server for `--live`.
@@ -102,6 +108,11 @@ REPORT_S = 10.0  ##< Seconds between progress lines of `--live`.
 WAR_WINDOW_S = 60.0  ##< Window in which repeated repairs of a pixel are counted.
 WAR_REPAIRS = 5  ##< Repairs of one pixel within the window that suggest a repair war.
 WAR_WARN_S = 600.0  ##< Seconds between two repair-war warnings.
+BLOCK_SECONDS = 20.0  ##< Seconds in which none of a source's pixels appeared ...
+BLOCK_PIXELS = 300  ##< ... while at least this many were sent: its /64 is blocked.
+FEED_ALIVE_S = 5.0  ##< The feed counts as alive if it showed a change this recently.
+BLOCK_REST_S = 7200.0  ##< Seconds a blocked /64 rests; doubled for each further block.
+BLOCK_REST_MAX_S = 86400.0  ##< Longest rest of a blocked /64, in seconds.
 
 ## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
 ## source: temporary, DAD failed, deprecated, tentative.
@@ -457,6 +468,11 @@ class LiveKeeper:
         self.wrong: set[int] = set()
         ## Pixel index -> time it was last sent.
         self.sent: dict[int, float] = {}
+        ## Pixel index -> source it was last sent from, until it is correct.
+        self.sender: dict[int, str | None] = {}
+        ## Sources of the sent pixels that turned correct since the list was
+        ## last emptied, one entry per pixel; `live_loop()` empties it.
+        self.arrivals: list[str | None] = []
 
     def _check(self, position: int) -> None:
         """Update `wrong` for one image pixel from the mirror.
@@ -471,6 +487,8 @@ class LiveKeeper:
         else:
             self.wrong.discard(position)
             self.sent.pop(position, None)
+            if position in self.sender:
+                self.arrivals.append(self.sender.pop(position))
 
     def load(self, rgb: bytes) -> None:
         """Take a full snapshot of the canvas.
@@ -498,19 +516,20 @@ class LiveKeeper:
             if position in target:
                 self._check(position)
 
-    def due(self, now: float) -> list[int]:
+    def due(self, now: float, limit: int | None = None) -> list[int]:
         """Return the wrong pixels to send now, and note them as sent.
 
         A pixel sent less than RESEND_AFTER seconds ago is left alone: its
         repaint may not have shown up in the feed yet.
 
         @param now Monotonic time.
+        @param limit Most pixels to return; the others wait for a later call.
         @return Canvas pixel indexes, in order.
         """
         positions = sorted(
             position for position in self.wrong
             if now - self.sent.get(position, -RESEND_AFTER) >= RESEND_AFTER
-        )
+        )[:limit]
         for position in positions:
             self.sent[position] = now
         return positions
@@ -527,6 +546,104 @@ class LiveKeeper:
         ]
 
 
+def source_name(source: str | None) -> str:
+    """Name a source address in messages.
+
+    @param source Source address, or None for the system's choice.
+    @return The address, or a description of the system's choice.
+    """
+    return source or "the default address"
+
+
+class SourceGuard:
+    """Notice sources whose /64 the server ignores, and let them rest.
+
+    The server sometimes stops painting the pixels of a /64 for a while,
+    though it still answers its pings, and blocks it sooner and for longer
+    when it keeps sending. A source counts as blocked when none of the
+    pixels it sent appeared in the live feed for BLOCK_SECONDS, while it
+    sent at least BLOCK_PIXELS and the feed showed other changes. It then
+    rests for BLOCK_REST_S, twice as long for each further block in this
+    run, at most BLOCK_REST_MAX_S; nothing is sent from it while it rests.
+    """
+
+    def __init__(self, sources: Sequence[str | None], rest: float = BLOCK_REST_S) -> None:
+        """Start with every source in use.
+
+        @param sources Source addresses; None stands for the system's choice.
+        @param rest Seconds of the first rest of a blocked source.
+        """
+        ## All sources, in the order given.
+        self.sources = list(sources)
+        ## Seconds of the first rest.
+        self.rest = rest
+        ## Source -> pixels sent from it since one of its pixels last appeared.
+        self.unseen: dict[str | None, int] = dict.fromkeys(self.sources, 0)
+        ## Source -> time the first of those pixels was sent, or None.
+        self.unseen_since: dict[str | None, float | None] = dict.fromkeys(self.sources)
+        ## Source -> time until which it rests.
+        self.until: dict[str | None, float] = dict.fromkeys(self.sources, 0.0)
+        ## Source -> number of times it was blocked.
+        self.blocks: dict[str | None, int] = dict.fromkeys(self.sources, 0)
+
+    def active(self, now: float) -> list[str | None]:
+        """Return the sources not resting, in the order given.
+
+        @param now Monotonic time.
+        @return The sources that may send now.
+        """
+        return [source for source in self.sources if now >= self.until[source]]
+
+    def resting(self, now: float) -> list[str | None]:
+        """Return the sources that rest now.
+
+        @param now Monotonic time.
+        @return The resting sources, in the order given.
+        """
+        return [source for source in self.sources if now < self.until[source]]
+
+    def sent(self, source: str | None, count: int, now: float) -> None:
+        """Note pixels sent from a source.
+
+        @param source The source they were sent from.
+        @param count Number of pixels.
+        @param now Monotonic time once they were sent.
+        """
+        if self.unseen_since[source] is None:
+            self.unseen_since[source] = now
+        self.unseen[source] += count
+
+    def arrived(self, source: str | None) -> None:
+        """Note that a pixel sent from a source appeared on the canvas.
+
+        @param source The source it was sent from.
+        """
+        if source in self.unseen:
+            self.unseen[source] = 0
+            self.unseen_since[source] = None
+
+    def check(self, now: float, feed_alive: bool) -> list[tuple[str | None, int, float, float]]:
+        """Find the sources that are blocked now, and let them rest.
+
+        @param now Monotonic time.
+        @param feed_alive Whether the live feed showed changes recently; a
+               quiet feed proves nothing.
+        @return One (source, pixels unseen, seconds unseen, seconds of rest)
+                per source found blocked.
+        """
+        found = []
+        for source in self.active(now):
+            since = self.unseen_since[source]
+            if (feed_alive and since is not None and self.unseen[source] >= BLOCK_PIXELS
+                    and now - since >= BLOCK_SECONDS):
+                self.blocks[source] += 1
+                rest = min(self.rest * 2 ** (self.blocks[source] - 1), BLOCK_REST_MAX_S)
+                self.until[source] = now + rest
+                found.append((source, self.unseen[source], now - since, rest))
+                self.unseen[source], self.unseen_since[source] = 0, None
+        return found
+
+
 def live_loop(
     image: Image.Image,
     x: int,
@@ -538,10 +655,14 @@ def live_loop(
     sources: Sequence[str | None] = (None,),
     events: queue.Queue | None = None,
     stop: threading.Event | None = None,
+    rate: float = DEFAULT_RATE,
+    guard: SourceGuard | None = None,
 ) -> None:
     """Keep the image on the canvas by following the live feed.
 
-    Runs until interrupted, or until `stop` is set.
+    Runs until interrupted, or until `stop` is set. Each round sends at most
+    one batch per source, so that a blocked source is noticed and left out
+    (`SourceGuard`) also during a long first painting.
 
     @param image Resized RGBA image that should be on the canvas.
     @param x Horizontal canvas offset of the image.
@@ -555,6 +676,8 @@ def live_loop(
     @param events Queue of live-feed events; if None, a reader thread for
            `server` fills a new one.
     @param stop Set to end the loop; also ends the reader thread.
+    @param rate Most pixels per second from each source.
+    @param guard Tracks blocked sources; if None, one for `sources` is made.
     @throws OSError If the fping process cannot be started.
     @throws RuntimeError If fping exits with an unexpected status.
     """
@@ -564,12 +687,40 @@ def live_loop(
         threading.Thread(target=read_events, args=(server, events, stop),
                          daemon=True).start()
     keeper = LiveKeeper(image, x, y, tolerance)
+    guard = guard or SourceGuard(sources)
     rounds = 0
     was_clean = False
-    repaired = 0  # pixels sent since the last progress line
+    repaired = 0  # pixels repaired since the last progress line
+    painting: set[int] = set()  # pixels of the first painting not sent yet
+    paint_total, paint_shown = 0, -1
+    progress_open = False  # a progress bar line is waiting for its end
     last_report = time.monotonic()
+    last_px = -math.inf  # time the feed last showed changes
     war_start, war_counts = last_report, {}
     last_warning = -WAR_WARN_S
+    resting: set[str | None] = set()
+    all_resting = False
+
+    def note(message: str, error: bool = False) -> None:
+        """Print a line, ending an unfinished progress bar first.
+
+        @param message The line to print.
+        @param error Print it on stderr instead of stdout.
+        """
+        nonlocal progress_open
+        if progress_open:
+            sys.stderr.write("\n")
+            progress_open = False
+        print(message, file=sys.stderr if error else sys.stdout)
+
+    def clock(seconds: float) -> str:
+        """Return the wall-clock time some seconds from now.
+
+        @param seconds Seconds from now.
+        @return The time as HH:MM.
+        """
+        return time.strftime("%H:%M", time.localtime(time.time() + seconds))
+
     try:
         while not stop.is_set():
             try:
@@ -581,54 +732,106 @@ def live_loop(
                     first = keeper.mirror is None
                     keeper.load(value)
                     if first:
-                        print(f"Live feed connected: {len(keeper.wrong)} of "
-                              f"{len(keeper.target)} pixel(s) to paint.")
+                        painting = set(keeper.wrong)
+                        paint_total = len(painting)
+                        note(f"Live feed connected: {len(keeper.wrong)} of "
+                             f"{len(keeper.target)} pixel(s) to paint.")
                 elif kind == "px":
                     keeper.apply(value)
+                    last_px = time.monotonic()
                 elif kind == "error":
-                    print(f"Warning: live feed: {value}", file=sys.stderr)
+                    note(f"Warning: live feed: {value}", error=True)
                 try:
                     kind, value = events.get_nowait()
                 except queue.Empty:
                     kind = ""
             if keeper.mirror is None:
                 continue
+
+            for source in keeper.arrivals:
+                guard.arrived(source)
+            keeper.arrivals.clear()
             now = time.monotonic()
-            positions = keeper.due(now)
+            for source, unseen, seconds, rest in guard.check(now, now - last_px < FEED_ALIVE_S):
+                note(f"Warning: none of the last {unseen} pixel(s) sent from "
+                     f"{source_name(source)} appeared in {seconds:.0f} s, while the "
+                     "live feed shows other changes: the server ignores this /64. "
+                     f"Resting it for {rest / 3600:g} h, until {clock(rest)}.",
+                     error=True)
+            now_resting = set(guard.resting(now))
+            for source in guard.sources:
+                if source in resting and source not in now_resting:
+                    note(f"[{time.strftime('%H:%M:%S')}] Sending from "
+                         f"{source_name(source)} again after its rest.")
+            resting = now_resting
+            active = guard.active(now)
+            if not active:
+                if not all_resting:
+                    wait = min(guard.until.values()) - now
+                    note("Warning: every source is resting; nothing is sent until "
+                         f"{clock(wait)}. Add another /64 with --source to go on "
+                         "sooner.", error=True)
+                    all_resting = True
+                continue
+            all_resting = False
+
+            shift = rounds % len(active)
+            order = active[shift:] + active[:shift]
+            positions = keeper.due(now, len(order) * BATCH_SIZE)
             if positions:
                 if fuzz:
                     random.shuffle(positions)
                 rounds += 1
-                first_round = rounds == 1
+                fresh = painting.intersection(positions)
                 if now - war_start >= WAR_WINDOW_S:
                     war_start, war_counts = now, {}
-                for position in positions if not first_round else ():
-                    war_counts[position] = war_counts.get(position, 0) + 1
+                for position in positions:
+                    if position not in fresh:
+                        war_counts[position] = war_counts.get(position, 0) + 1
                 fighting = sum(count >= WAR_REPAIRS for count in war_counts.values())
                 if fighting and now - last_warning >= WAR_WARN_S:
                     last_warning = now
-                    print(f"Warning: {fighting} pixel(s) were painted over "
-                          f"{WAR_REPAIRS} or more times within a minute. Another "
-                          "repair loop probably keeps this area; two loops repaint "
-                          "each other forever. Consider moving the image.",
-                          file=sys.stderr)
-                send_addresses(keeper.addresses(positions), fping,
-                               total_pixels=len(positions) if first_round else None,
-                               sources=sources, first=rounds)
-                repaired += 0 if first_round else len(positions)
+                    note(f"Warning: {fighting} pixel(s) were painted over "
+                         f"{WAR_REPAIRS} or more times within a minute. Another "
+                         "repair loop probably keeps this area; two loops repaint "
+                         "each other forever. Consider moving the image.",
+                         error=True)
+                # send_addresses() gives batch i to order[i]: note who sends what.
+                senders = [order[(index // BATCH_SIZE) % len(order)]
+                           for index in range(len(positions))]
+                keeper.sender.update(zip(positions, senders))
+                send_addresses(keeper.addresses(positions), fping, sources=order,
+                               rate=rate)
+                done = time.monotonic()
+                for source in order:
+                    count = senders.count(source)
+                    if count:
+                        guard.sent(source, count, done)
+                painting -= fresh
+                repaired += len(positions) - len(fresh)
                 was_clean = False
+
+            if paint_total and paint_shown < paint_total:
+                painting &= keeper.wrong  # painted meanwhile, by someone else
+                painted = paint_total - len(painting)
+                if painted != paint_shown:
+                    write_progress(painted, paint_total)
+                    paint_shown = painted
+                    progress_open = painted < paint_total
             now = time.monotonic()
             stamp = time.strftime("%H:%M:%S")
-            if repaired and now - last_report >= REPORT_S:
+            if repaired and now - last_report >= REPORT_S and not progress_open:
                 state = ("the image is intact" if not keeper.wrong
                          else f"{len(keeper.wrong)} pixel(s) wrong now")
-                print(f"[{stamp}] Repaired {repaired} pixel(s) in the last "
-                      f"{now - last_report:.0f} s; {state}.")
+                note(f"[{stamp}] Repaired {repaired} pixel(s) in the last "
+                     f"{now - last_report:.0f} s; {state}.")
                 repaired, last_report = 0, now
             elif not keeper.wrong and not was_clean and not repaired:
-                print(f"[{stamp}] Canvas matches the image; watching.")
+                note(f"[{stamp}] Canvas matches the image; watching.")
                 was_clean, last_report = True, now
     finally:
+        if progress_open:
+            sys.stderr.write("\n")
         stop.set()
 
 
@@ -642,6 +845,7 @@ def repair_loop(
     tolerance: int,
     fuzz: bool,
     sources: Sequence[str | None] = (None,),
+    rate: float = DEFAULT_RATE,
 ) -> None:
     """Repeatedly compare the canvas with the image and re-send wrong pixels.
 
@@ -658,6 +862,7 @@ def repair_loop(
     @param fuzz Send the repairs of each pass in random order.
     @param sources Source addresses to spread the pings over; None lets the
            system choose.
+    @param rate Most pixels per second from each source.
     @throws OSError If the fping process cannot be started.
     @throws RuntimeError If fping exits with an unexpected status.
     """
@@ -683,7 +888,7 @@ def repair_loop(
         print(f"[{stamp}] {len(addresses)} wrong pixel(s); re-sending.")
         passes += 1
         send_addresses(addresses, fping, total_pixels=len(addresses),
-                       sources=sources, first=passes)
+                       sources=sources, first=passes, rate=rate)
 
 
 def visible_pixel_count(image: Image.Image) -> int:
@@ -730,12 +935,22 @@ def write_progress(sent: int, total: int) -> None:
     sys.stderr.flush()
 
 
+def ping_interval_ms(rate: float) -> int:
+    """Return the fping interval that keeps one source at or below a rate.
+
+    @param rate Pixels per second.
+    @return Milliseconds between two pings, rounded up, at least 1.
+    """
+    return max(1, math.ceil(1000 / rate))
+
+
 def send_addresses(
     addresses: Iterable[str],
     fping: str,
     total_pixels: int | None = None,
     sources: Sequence[str | None] = (None,),
     first: int = 0,
+    rate: float = DEFAULT_RATE,
 ) -> tuple[int, int]:
     """Submit pixel addresses to fping in batches.
 
@@ -750,6 +965,7 @@ def send_addresses(
            choose.
     @param first Index of the source that gets the first batch; it is taken
            modulo the number of sources.
+    @param rate Most pixels per second from each source.
     @return A pair containing the number submitted and the number of batches
             fping marked unreachable.
     @throws OSError If the fping process cannot be started.
@@ -762,7 +978,7 @@ def send_addresses(
         "--ipv6",
         "--quiet",
         "--count=1",
-        f"--interval={PING_INTERVAL_MS}",
+        f"--interval={ping_interval_ms(rate)}",
         f"--timeout={PING_TIMEOUT_MS}",
     ]
     sources = list(sources) or [None]
@@ -871,6 +1087,15 @@ def main(argv: list[str] | None = None) -> int:
         "(default: chosen by the system)",
     )
     parser.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_RATE,
+        metavar="PIXELS",
+        help=f"most pixels per second from each source, at most {MAX_RATE}, the "
+        f"server's limit per /64; sending slower delays the blocks the server "
+        f"puts on a /64 that sends a lot (default: {DEFAULT_RATE})",
+    )
+    parser.add_argument(
         "--live",
         action="store_true",
         help="keep the image by following the server's live feed: repaint "
@@ -908,6 +1133,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("interval must be a finite number greater than zero")
     if not 0 <= args.tolerance <= 255:
         parser.error("tolerance must be between 0 and 255")
+    if not 0 < args.rate <= MAX_RATE:
+        parser.error(f"rate must be greater than 0 and at most {MAX_RATE}")
     if args.live and args.canvas_url:
         parser.error("use either --live or --canvas-url")
 
@@ -919,7 +1146,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     if sources != [None]:
-        print(f"Sending from {len(sources)} source(s): {', '.join(sources)}.")
+        print(f"Sending from {len(sources)} source(s), at most {args.rate:g} "
+              f"pixels per second each: {', '.join(sources)}.")
 
     try:
         with Image.open(args.image) as source:
@@ -962,7 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Following the live feed of {args.server}; press Ctrl-C to stop.")
         try:
             live_loop(image, args.x, args.y, fping, args.server, args.tolerance,
-                      args.fuzz, sources)
+                      args.fuzz, sources, rate=args.rate)
         except KeyboardInterrupt:
             print("\nStopped watching.", file=sys.stderr)
         except OSError as exc:
@@ -979,6 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
             fping,
             total_pixels=total_pixels,
             sources=sources,
+            rate=args.rate,
         )
     except OSError as exc:
         parser.error(f"could not run fping: {exc}")
@@ -1009,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.tolerance,
                 args.fuzz,
                 sources,
+                args.rate,
             )
         except KeyboardInterrupt:
             print("\nStopped watching.", file=sys.stderr)

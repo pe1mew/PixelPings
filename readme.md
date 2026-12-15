@@ -205,6 +205,7 @@ Ctrl-C, in one of two ways:
 | `--scale PERCENT` | 100 | Scales the width and height above. |
 | `--fuzz` | off | Send pixels, and each pass's repairs, in random order instead of row by row. |
 | `--source ADDRESS\|INTERFACE` | chosen by the system | Send the pings from this IPv6 address, or from the stable global address of this interface (Linux). Repeat it, or separate values with commas, to spread the pings over several /64s ([below](#sending-from-several-64s)). |
+| `--rate PIXELS` | 50 | Most pixels per second from each source, at most 100, the server's limit per /64. Half the limit by default: a /64 that sends a lot is blocked for a while ([below](#sending-from-several-64s)). |
 | `--live` | off | Keep the image by following the live feed ([below](#following-the-live-feed)). |
 | `--server URL` | `https://pixelpings.ffmuc.net` | Server whose live feed `--live` follows. |
 | `--canvas-url URL` | none | Keep the image by downloading this snapshot of the whole canvas ([below](#repairing-from-a-snapshot)). Not together with `--live`. Without either, the script paints once and stops. |
@@ -230,8 +231,15 @@ same stream the website shows:
 3. Every 0.2 s it repaints the pixels it noted. A repaint usually shows up
    in the feed within a second; a pixel that is still wrong 2 s after it
    was sent goes out again, through the next source when there are
-   several.
-4. When the connection drops, it reconnects, and starts again from the new
+   several. Each round sends at most one batch of 500 pixels per source,
+   also during the first painting, so the script can react between rounds.
+4. It notes which source sent each pixel. When none of the pixels of one
+   source appear for 20 s, while it sent at least 300 and the feed shows
+   other changes, the server ignores that /64. The script then stops using
+   it for 2 hours, twice as long after each further block, at most a day,
+   and the other sources go on. With every source resting it sends nothing
+   until the first one may send again.
+5. When the connection drops, it reconnects, and starts again from the new
    snapshot.
 
 In a live test, a 50-pixel image was painted over twice, 5 and 10 pixels
@@ -279,12 +287,21 @@ forms are equivalent, and may be mixed:
   startup; restart the script after the network prefix changes.
 - **An address** must be on this host, or `fping` refuses it.
 - **The batches go to the sources in turn**, and one `fping` per source runs
-  at the same time. Two /64s therefore paint up to 200 pixels per second,
-  and the first 500 pixels of each /64 go out at once. In a live test, two
-  /64s painted a 1,000-pixel image in 5.6 s, and all 1,000 pixels appeared.
+  at the same time, each at `--rate` pixels per second. Two /64s therefore
+  paint up to 100 pixels per second by default, or 200 with `--rate 100`.
+  In a live test at 100 pixels per second each, two /64s painted a
+  1,000-pixel image in 5.6 s, and all 1,000 pixels appeared.
 - **Each repair pass starts with the next source.** A pixel whose ping one
   /64 lost, because it was blocked for example, goes out through another
   /64 in a later pass.
+- **`--live` stops using a blocked /64.** More /64s do not prevent blocks:
+  the batches spread the pixels evenly, so every /64 sends about as much,
+  and all of them would be blocked at about the same time. A block is
+  noticed within about 20 s ([above](#following-the-live-feed)), and the
+  /64 rests for hours, as it must: sending into a blocked /64 makes its
+  next block come sooner and last longer. `--canvas-url` and a single
+  painting have no live feed to notice a block with, and keep using every
+  source.
 
 Without `--source`, the system chooses the address, which is usually the
 one of the default route. On a host whose main network is shared with other
@@ -296,7 +313,7 @@ shows how to give one host several /64s with VLANs and source routing.
 
 | Message | Meaning |
 |---|---|
-| `Sending from 2 source(s): ADDRESS, ADDRESS.` | The addresses `--source` resolved to. |
+| `Sending from 2 source(s), at most 50 pixels per second each: ADDRESS, ADDRESS.` | The addresses `--source` resolved to, and `--rate`. |
 | `Progress: [####------] ...` | Pixels submitted so far; not replies received. |
 | `Submitted N pixel pings to Pixelpings.` | The first painting is done. |
 | `fping marked one or more targets unreachable in N batch(es) ...` | Some replies took longer than fping's 100 ms timeout. Usually harmless: the pings were sent. |
@@ -304,6 +321,9 @@ shows how to give one host several /64s with VLANs and source routing.
 | `Live feed connected: N of M pixel(s) to paint.` | `--live`: the snapshot shows N of the image's M pixels wrong; those are painted now. |
 | `[12:00:20] Repaired N pixel(s) in the last 10 s; the image is intact.` | `--live`: a summary, at most every 10 s, while there is something to repair. |
 | `Warning: N pixel(s) were painted over 5 or more times within a minute ...` | `--live`: another repair loop probably keeps this area (see below). Printed at most every 10 minutes. |
+| `Warning: none of the last N pixel(s) sent from ADDRESS appeared in S s ... Resting it for 2 h, until 14:30.` | `--live`: the server ignores that /64; it is not used until then. |
+| `[14:30:02] Sending from ADDRESS again after its rest.` | `--live`: the rest is over; the /64 is used again. |
+| `Warning: every source is resting; nothing is sent until 14:30 ...` | `--live`: every /64 is blocked; the script waits, and keeps following the feed. |
 | `Warning: live feed: ...` | The live feed dropped; the script reconnects. |
 | `Watching URL every N s; press Ctrl-C to stop.` | `--canvas-url`: the repair loop has started. |
 | `[12:00:05] N wrong pixel(s); re-sending.` | `--canvas-url`: a pass found pixels to repair. |
@@ -319,7 +339,7 @@ shows how to give one host several /64s with VLANs and source routing.
 | `fping: cannot bind source address : Cannot assign requested address` | A `--source` address is not on this host. | Check the addresses with `ip -6 -br addr`. |
 | `interface NAME has no usable global IPv6 address` | The interface has no address in its /64, or is not there. | Check the interface; on a new VLAN, check that router advertisements arrive. |
 | `canvas snapshot is WxH, expected 1920x1080` | The URL serves a part of the canvas, or a scaled copy. | Use a URL that serves the whole canvas at full size. |
-| Pings are submitted, but no pixel changes | The server ignores the /64 for a while, though it still answers the pings. | Add another /64 with `--source`, and let the blocked one rest for some hours. |
+| Pings are submitted, but no pixel changes | The server ignores the /64 for a while, though it still answers the pings. | Add another /64 with `--source`, and let the blocked one rest for some hours; `--live` does this itself. Send less: a lower `--rate`, a smaller image, or a quieter place. |
 | The same pixels are repaired in every pass, or the repair-war warning | Someone else keeps that area, or the snapshot is lossy. | Raise `--tolerance` for a JPEG snapshot; otherwise move the image to a quieter place. |
 
 Repair loops work against each other: two scripts that keep different
