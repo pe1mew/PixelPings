@@ -150,7 +150,8 @@ class RateTests(unittest.TestCase):
         """The fping interval is rounded up, so a source never sends faster than the rate."""
         self.assertEqual(keep_image.ping_interval_ms(50), 20)
         self.assertEqual(keep_image.ping_interval_ms(100), 10)
-        self.assertEqual(keep_image.ping_interval_ms(95), 11)
+        self.assertEqual(keep_image.ping_interval_ms(750), 1.334)
+        self.assertEqual(keep_image.ping_interval_ms(95), 10.527)
         self.assertEqual(keep_image.ping_interval_ms(5000), 1)
 
     @patch("keep_image.subprocess.run")
@@ -161,14 +162,29 @@ class RateTests(unittest.TestCase):
         self.assertIn("--interval=20", run.call_args.args[0])
         keep_image.send_addresses(["a"], "fping", rate=100)
         self.assertIn("--interval=10", run.call_args.args[0])
+        keep_image.send_addresses(["a"], "fping", rate=750)
+        self.assertIn("--interval=1.334", run.call_args.args[0])
 
     def test_a_rate_above_the_server_limit_is_refused(self) -> None:
-        """`--rate` above the server's limit per /64, or zero, is a command-line error."""
-        for rate in ("150", "0"):
-            errors = io.StringIO()
-            with redirect_stderr(errors), self.assertRaises(SystemExit):
-                keep_image.main(["x.png", "--x", "0", "--y", "0", "--rate", rate])
-            self.assertIn("rate must be greater than 0 and at most 100", errors.getvalue())
+        """`--rate` above the limit /api/config reports is a command-line error."""
+        config = io.BytesIO(b'{"width":2560,"height":1440,"rate":750}')
+        errors = io.StringIO()
+        try:
+            with patch("keep_image.shutil.which", return_value="fping"), \
+                    patch("keep_image.urllib.request.urlopen", return_value=config), \
+                    redirect_stderr(errors), self.assertRaises(SystemExit):
+                keep_image.main(["x.png", "--x", "0", "--y", "0", "--rate", "751"])
+        finally:
+            keep_image.use_canvas_size(2560, 1440, 750)
+        self.assertIn("rate must be at most 750, the server's limit per /64",
+                      errors.getvalue())
+
+    def test_a_rate_of_zero_is_refused(self) -> None:
+        """`--rate 0` is a command-line error before anything is sent or fetched."""
+        errors = io.StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit):
+            keep_image.main(["x.png", "--x", "0", "--y", "0", "--rate", "0"])
+        self.assertIn("rate must be a number greater than zero", errors.getvalue())
 
 
 class SourceGuardTests(unittest.TestCase):
@@ -250,7 +266,7 @@ class CanvasSizeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         """Put the default canvas size back."""
-        keep_image.use_canvas_size(2560, 1440)
+        keep_image.use_canvas_size(2560, 1440, 750)
 
     def answer(self, body: bytes) -> io.BytesIO:
         """Return a fake HTTP response.
@@ -264,9 +280,20 @@ class CanvasSizeTests(unittest.TestCase):
         """The width and height of /api/config become the canvas size."""
         body = b'{"width":3000,"height":2000,"rate":750}'
         with patch("keep_image.urllib.request.urlopen", return_value=self.answer(body)) as get:
-            keep_image.find_canvas_size("https://example.invalid/")
+            keep_image.find_server_settings("https://example.invalid/")
         self.assertEqual(get.call_args[0][0], "https://example.invalid/api/config")
         self.assertEqual((keep_image.WIDTH, keep_image.HEIGHT), (3000, 2000))
+        self.assertEqual(keep_image.MAX_RATE, 750)
+
+    def test_the_rate_limit_comes_from_the_config(self) -> None:
+        """The rate in /api/config becomes the cap; without one, the cap stays."""
+        for body, expected in ((b'{"width":2560,"height":1440,"rate":1200}', 1200),
+                               (b'{"width":2560,"height":1440}', 750),
+                               (b'{"width":2560,"height":1440,"rate":-5}', 750)):
+            keep_image.use_canvas_size(2560, 1440, 750)
+            with patch("keep_image.urllib.request.urlopen", return_value=self.answer(body)):
+                keep_image.find_server_settings("https://example.invalid")
+            self.assertEqual(keep_image.MAX_RATE, expected)
 
     def test_unusable_answers_keep_the_default(self) -> None:
         """A failed request or an answer without a size keeps 2560 x 1440, with a warning."""
@@ -275,7 +302,7 @@ class CanvasSizeTests(unittest.TestCase):
             errors = io.StringIO()
             with patch("keep_image.urllib.request.urlopen", side_effect=[effect]), \
                     redirect_stderr(errors):
-                keep_image.find_canvas_size("https://example.invalid")
+                keep_image.find_server_settings("https://example.invalid")
             self.assertEqual((keep_image.WIDTH, keep_image.HEIGHT), (2560, 1440))
             self.assertIn("assuming 2560x1440", errors.getvalue())
 

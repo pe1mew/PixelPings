@@ -18,6 +18,11 @@ stream on 2026-12-12.
 | Global rate limit | 20,000 px/s | `/api/config` |
 | Viewer update interval | 100 ms (10 updates/s) | measured |
 
+On 2026-12-18 the server reported a canvas of 2560 x 1440, a rate limit of
+750 px/s per /64 with a burst of 3,000, and a global limit of 150,000
+px/s. The Morse tools read the canvas size from `/api/config` at start.
+None of this changes the timing below.
+
 Viewers receive pixel changes over Server-Sent Events (`/api/events`, event
 type `px`). The server collects the changes for 100 ms and sends them as one
 `px` message. Over a 60-second measurement, 663 `px` messages arrived. The

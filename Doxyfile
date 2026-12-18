@@ -24,7 +24,8 @@ INPUT                  = readme.md \
                          pixeltransfer.py \
                          test_send_image.py \
                          test_keep_image.py \
-                         test_pixeltransfer.py
+                         test_pixeltransfer.py \
+                         test_canvas_size.py
 USE_MDFILE_AS_MAINPAGE = readme.md
 INPUT_ENCODING         = UTF-8
 MARKDOWN_ID_STYLE      = GITHUB

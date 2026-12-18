@@ -34,6 +34,7 @@ that use it in other ways:
 | `test_send_image.py` | Unit tests for `send_image.py`. |
 | `test_keep_image.py` | Unit tests for `keep_image.py`. |
 | `test_pixeltransfer.py` | Unit tests for `pixeltransfer.py`, and transfers over a simulated canvas. |
+| `test_canvas_size.py` | Tests for reading the canvas size in the Morse tools and the heatmap. |
 | `Doxyfile` | Doxygen settings for the code documentation ([below](#code-documentation)). |
 | `LICENSE`, `license.md` | MIT License and a summary of it. |
 | `contributing.md`, `code_of_conduct.md` | How to contribute, and the rules for doing so. |
@@ -145,7 +146,10 @@ their RGB colour because Pixelpings supports RGB, not alpha.
 
 To resize to 200x200 and send pixels in random order, add `--width 200
 --height 200 --fuzz`. To scale the source image to half size, use
-`--scale 50`.
+`--scale 50`. `--rate PIXELS` sets the pixels per second (default 100), at
+most the server's limit per /64 (750 in December 2026). In a live test at
+`--rate 750`, 500 pixels appeared on the canvas within 1.4 s, at about 620
+pixels per second: fping sends somewhat slower than asked at high rates.
 
 ### How it works
 
@@ -163,21 +167,31 @@ To resize to 200x200 and send pixels in random order, add `--width 200
    memory proportional to the number of visible pixels.
 5. Addresses are submitted to `fping` in batches of up to 500. The progress
    bar advances after each batch and counts submitted pixel addresses, not
-   successful echo replies. `fping` sends one IPv6 ping per address with a
-   10 ms interval and a 100 ms timeout, so at most 100 requests per second.
+   successful echo replies. `fping` sends one IPv6 ping per address with an
+   interval of 1000 / `--rate` ms (10 ms by default, so at most 100
+   requests per second) and a 100 ms timeout.
 
 `fping` may report targets as unreachable if no echo reply arrives within
 its 100 ms timeout, even though the requests were submitted.
 
 ### Canvas size
 
-The server reports the canvas size in `/api/config`. `send_image.py` and
-`keep_image.py` read it at start, and check the placement and the size of
-the image against it. If the server cannot be reached, they warn and
-assume 2560x1440. `--server URL` chooses another server.
+The server reports the canvas size and its rate limit per /64 in
+`/api/config`. Every tool reads them at start:
 
-The other tools (Morse, heatmap and file transfer) still assume the old
-1920x1080 canvas, and do not work on the current one.
+- `send_image.py` and `keep_image.py` check the placement and the size of
+  the image against the canvas, and `--rate` against the limit.
+- `pixelmorsesender.py` and `pixelmorsereceiver.py` check that the pixel
+  lies on the canvas; the receiver also needs the width to find the pixel
+  in the live feed.
+- `pixelheatmap.py` counts and draws the whole canvas.
+- `pixeltransfer.py` uses the whole canvas, or chooses a part of it, and
+  sends at most 95% of the limit. Both peers read the size from the same
+  server, so they agree on it.
+
+If the server cannot be reached, a tool warns and assumes 2560x1440 and
+750 pixels per second. `--server URL` chooses another server. A tool that
+is running when the canvas changes size does not notice; start it again.
 
 ## Keeping an image on the canvas
 
@@ -216,7 +230,7 @@ Ctrl-C, in one of two ways:
 | `--scale PERCENT` | 100 | Scales the width and height above. |
 | `--fuzz` | off | Send pixels, and each pass's repairs, in random order instead of row by row. |
 | `--source ADDRESS\|INTERFACE` | chosen by the system | Send the pings from this IPv6 address, or from the stable global address of this interface (Linux). Repeat it, or separate values with commas, to spread the pings over several /64s ([below](#sending-from-several-64s)). |
-| `--rate PIXELS` | 50 | Most pixels per second from each source, at most 100, the server's limit per /64. Half the limit by default: a /64 that sends a lot is blocked for a while ([below](#sending-from-several-64s)). |
+| `--rate PIXELS` | 50 | Most pixels per second from each source, at most the server's limit per /64, which the script reads from `/api/config` at start (750 in December 2026, 100 before). The default stays well below it: a /64 that sends a lot is blocked for a while ([below](#sending-from-several-64s)). fping sends somewhat slower than asked at high rates: about 610 pixels per second with `--rate 750`. |
 | `--live` | off | Keep the image by following the live feed ([below](#following-the-live-feed)). |
 | `--server URL` | `https://pixelpings.ffmuc.net` | Server whose live feed `--live` follows. |
 | `--canvas-url URL` | none | Keep the image by downloading this snapshot of the whole canvas ([below](#repairing-from-a-snapshot)). Not together with `--live`. Without either, the script paints once and stops. |
@@ -300,8 +314,8 @@ forms are equivalent, and may be mixed:
 - **An address** must be on this host, or `fping` refuses it.
 - **The batches go to the sources in turn**, and one `fping` per source runs
   at the same time, each at `--rate` pixels per second. Two /64s therefore
-  paint up to 100 pixels per second by default, or 200 with `--rate 100`.
-  In a live test at 100 pixels per second each, two /64s painted a
+  paint up to 100 pixels per second by default, or about 1,200 with
+  `--rate 750`. In a live test at 100 pixels per second each, two /64s painted a
   1,000-pixel image in 5.6 s, and all 1,000 pixels appeared.
 - **Each repair pass starts with the next source.** A pixel whose ping one
   /64 lost, because it was blocked for example, goes out through another
@@ -438,8 +452,11 @@ disappears:
 ```
 
 The defaults are pixel (1489, 383), the quietest pixel found in
-experiment 3, and 3 WPM; `--wpm` accepts up to 6. With
-`-r`/`--repeat` the message (from the command line or a file) is sent again
+experiment 3 on the old 1920x1080 canvas, and 3 WPM. That pixel may no
+longer be quiet; run `pixelheatmap.py` to find a quiet one now. In a test
+on the new canvas, "TEST 2560" sent at 6 WPM to pixel (647, 1439), a
+pixel the old canvas did not have, was decoded correctly. `--wpm`
+accepts up to 6. With `-r`/`--repeat` the message (from the command line or a file) is sent again
 and again until Ctrl-C. Between repetitions the pixel stays off for 14 dot
 lengths, so the receiver puts each repetition on its own line; `--pause
 SECONDS` changes the extra 7 of those. Each colour change is pinged twice

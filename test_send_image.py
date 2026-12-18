@@ -91,6 +91,14 @@ class SendImageTests(unittest.TestCase):
         self.assertEqual(addresses, list(reversed(expected)))
 
     @patch("send_image.subprocess.run")
+    def test_rate_sets_the_fping_interval(self, run: Mock) -> None:
+        """`rate` becomes a fractional fping interval that never sends faster."""
+        run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+        with redirect_stderr(io.StringIO()):
+            send_image.send_addresses(["a"], "fping", rate=750)
+        self.assertIn("--interval=1.334", run.call_args.args[0])
+
+    @patch("send_image.subprocess.run")
     def test_send_addresses_batches_and_applies_rate_limit(
         self, run: Mock
     ) -> None:
@@ -130,13 +138,13 @@ class CanvasSizeTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         """Put the default canvas size back."""
-        send_image.use_canvas_size(2560, 1440)
+        send_image.use_canvas_size(2560, 1440, 750)
 
     def test_placement_follows_the_server_size(self) -> None:
         """An image placed beyond the old 1920 x 1080 canvas fits the server's size."""
         body = io.BytesIO(b'{"width":2560,"height":1440}')
         with patch("send_image.urllib.request.urlopen", return_value=body):
-            send_image.find_canvas_size("https://example.invalid")
+            send_image.find_server_settings("https://example.invalid")
         send_image.validate_placement(2000, 1200, 500, 200)
         with self.assertRaises(ValueError):
             send_image.validate_placement(2500, 0, 100, 1)

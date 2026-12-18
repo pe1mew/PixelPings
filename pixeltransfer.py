@@ -52,6 +52,7 @@ import http.client
 import ipaddress
 import itertools
 import json
+import math
 import os
 import queue
 import random
@@ -83,9 +84,19 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 PIXELPINGS_PREFIX = "2001:678:ed0:1225"  ##< Address prefix of the Pixelpings server.
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Pixelpings server URL.
-WIDTH = 1920  ##< Canvas width in pixels.
-HEIGHT = 1080  ##< Canvas height in pixels.
-PIXELS = WIDTH * HEIGHT  ##< Number of canvas pixels.
+
+## The canvas size: the defaults below are replaced at start by the size the
+## server reports in `/api/config` (see `use_canvas_size()`). Both peers read
+## it from the same server, so they agree on it.
+WIDTH = 2560
+## Canvas height in pixels; see WIDTH.
+HEIGHT = 1440
+## Number of canvas pixels; see WIDTH.
+PIXELS = WIDTH * HEIGHT
+MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
+
+## Peer region meaning the whole canvas, whatever its size at the time.
+WHOLE_CANVAS = "whole canvas"
 
 VERSION = 1  ##< Protocol version.
 FRAME_PIXELS = 64  ##< Pixels per frame (N).
@@ -103,8 +114,13 @@ SECURE_CHUNK_BYTES = SECURE_BODY_BYTES - 5  ##< File bytes per DATA frame (C), p
 CAP_ENCRYPT = 1  ##< Capability bit in HELLO and HELLO-REPLY: encryption (phase 2).
 MAX_NAME_BYTES = 64  ##< Longest file name in a FILE-OFFER, in UTF-8 bytes.
 
-DEFAULT_RATE = 95.0  ##< Default sending rate in pixels per second.
-MAX_RATE = 100.0  ##< Rate limit per sending /64.
+## Default sending rate in pixels per second, well below the server's limit:
+## a /64 that sends a lot is blocked for a while.
+DEFAULT_RATE = 95.0
+## Rate limit per sending /64 in pixels per second; replaced at start by the
+## `rate` in `/api/config`. The tool sends at most RATE_MARGIN of it.
+MAX_RATE = 750.0
+RATE_MARGIN = 0.95  ##< Share of the server's rate limit the tool sends at most.
 TICK = 0.1  ##< Length of one iteration, the server's update interval.
 WINDOW = 128  ##< Most reliable frames not yet acknowledged (W).
 LOOKAHEAD = 128  ##< Frames a receiver expects ahead of its base.
@@ -256,6 +272,20 @@ def x25519_shared(key: X25519PrivateKey, peer: bytes) -> bytes | None:
         return None
 
 
+def use_canvas_size(width: int, height: int) -> None:
+    """Set the canvas size the tool works with.
+
+    @param width Canvas width in pixels.
+    @param height Canvas height in pixels.
+    @throws ValueError If the size is not usable.
+    """
+    global WIDTH, HEIGHT, PIXELS  # pylint: disable=global-statement
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
+        raise ValueError(f"unusable canvas size {width}x{height}")
+    WIDTH, HEIGHT, PIXELS = width, height, width * height
+
+
 def check_region(region: Region) -> str | None:
     """Check that a region lies on the canvas and is large enough.
 
@@ -316,7 +346,7 @@ def region_text(region: Region) -> str:
     """Format a region as X,Y,W,H.
 
     @param region Region to format.
-    @return Text such as `0,0,1920,1080`.
+    @return Text such as `0,0,2560,1440`.
     """
     return ",".join(str(value) for value in region)
 
@@ -782,7 +812,7 @@ class Peer:
         seed: bytes,
         key: Ed25519PrivateKey,
         peer_key: bytes,
-        region: Region | None = (0, 0, WIDTH, HEIGHT),
+        region: Region | str | None = WHOLE_CANVAS,
         rate: float = DEFAULT_RATE,
         files: Iterable[Path] = (),
         download_dir: Path | None = None,
@@ -799,9 +829,10 @@ class Peer:
         @param seed Seed bytes.
         @param key Own private key.
         @param peer_key The peer's raw public key.
-        @param region Region of the canvas to use, or None to choose one: the
-               initiator tests the canvas for guarded areas, the responder
-               looks for a HELLO in every candidate region.
+        @param region Region of the canvas to use; WHOLE_CANVAS for the whole
+               canvas; or None to choose one: the initiator tests the canvas
+               for guarded areas, the responder looks for a HELLO in every
+               candidate region.
         @param rate Sending rate in pixels per second.
         @param files Files to send after connecting.
         @param download_dir Directory for received files, or None to refuse
@@ -816,6 +847,8 @@ class Peer:
                connection without it; the responder then refuses requests
                without it. A responder without it accepts both phases.
         """
+        if region == WHOLE_CANVAS:
+            region = (0, 0, WIDTH, HEIGHT)
         ## Role.
         self.initiator = initiator
         ## Seed bytes.
@@ -2673,13 +2706,10 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     @param parser Parser, for error messages.
     @return Exit status.
     """
-    problem = check_region(args.region) if args.region is not None else None
-    if problem:
-        parser.error(problem)
     if not 0 <= args.repairs <= 20:
         parser.error("repairs must be between 0 and 20")
-    if not 0 < args.rate <= MAX_RATE:
-        parser.error(f"rate must be greater than 0 and at most {MAX_RATE:g}")
+    if not (math.isfinite(args.rate) and args.rate > 0):
+        parser.error("rate must be a number greater than zero")
     try:
         seed = read_seed(args.seed_file)
         key = load_private_key(args.key)
@@ -2695,18 +2725,28 @@ def connect(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     except (OSError, ValueError) as exc:
         print(f"Warning: cannot read the server settings: {exc}", file=sys.stderr)
         config = {}
+    global MAX_RATE  # pylint: disable=global-statement
     if config:
-        if (config.get("width"), config.get("height")) != (WIDTH, HEIGHT):
-            parser.error(f"server canvas is {config.get('width')}x{config.get('height')}, "
-                         f"not {WIDTH}x{HEIGHT}")
-        limit = float(config.get("rate", MAX_RATE))
-        if rate > limit * 0.95:
-            rate = limit * 0.95
-            print(f"Warning: server rate limit is {limit:g} px/s; sending at {rate:g}.",
-                  file=sys.stderr)
+        try:
+            use_canvas_size(config.get("width"), config.get("height"))
+        except ValueError as exc:
+            parser.error(f"server settings: {exc}")
+        limit = config.get("rate")
+        if isinstance(limit, (int, float)) and limit > 0:
+            MAX_RATE = float(limit)
         if prefix is None and config.get("prefix"):
             prefix = prefix_groups(config["prefix"])
+    else:
+        print(f"Warning: assuming a {WIDTH}x{HEIGHT} canvas and {MAX_RATE:g} px/s "
+              "per /64; the peer must see the same canvas size.", file=sys.stderr)
     prefix = prefix or PIXELPINGS_PREFIX
+    if rate > MAX_RATE * RATE_MARGIN:
+        rate = MAX_RATE * RATE_MARGIN
+        print(f"Warning: server rate limit is {MAX_RATE:g} px/s; sending at {rate:g}.",
+              file=sys.stderr)
+    problem = check_region(args.region) if args.region is not None else None
+    if problem:
+        parser.error(problem)
 
     try:
         source = resolve_source(args.source) if args.source else None
@@ -2779,8 +2819,8 @@ def main(argv: list[str] | None = None) -> int:
                          "auto: the sender tests the canvas and picks the least "
                          "guarded region, the listener finds it (default: auto)")
         sub.add_argument("--rate", type=float, default=DEFAULT_RATE,
-                         help=f"pixels per second, at most {MAX_RATE:g} "
-                         f"(default: {DEFAULT_RATE:g})")
+                         help="pixels per second; at most 95%% of the server's "
+                         f"limit per /64 is used (default: {DEFAULT_RATE:g})")
         sub.add_argument("--server", default=DEFAULT_SERVER,
                          help=f"server URL (default: {DEFAULT_SERVER})")
         sub.add_argument("--prefix", help="first four groups of the server's /64 address "

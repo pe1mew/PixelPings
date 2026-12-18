@@ -149,7 +149,8 @@ are files; the tool takes their paths as arguments (section 8).
 | `--peer-key FILE` | The peer's public key. Required. |
 
 Common options: `--region X,Y,W,H` or `--region auto` (the default, section
-11.4), `--rate PX_PER_S` (at most 100, default 95), `--repairs N` (section
+11.4), `--rate PX_PER_S` (default 95, at most 95% of the server's limit;
+section 9.3), `--repairs N` (section
 15), `-v`, `--server URL`, `--prefix`, `--fping PATH`, `--source ADDRESS` (the
 address, and so the /64, to send from); for `listen`, `--dir`
 and `--overwrite`. `listen --encrypt` refuses connections that do not use
@@ -179,10 +180,13 @@ Ways to send the pings, in order of preference:
 
 ### 9.2 Reading pixels
 
-Each peer keeps a **mirror**: a 1920 x 1080 x 3 byte copy of the canvas.
-The mirror starts from the `snapshot` event of `/api/events` (a PNG) and is
-updated by every `px` event (6-byte entries: a 3-byte index `y * 1920 + x`
-and RGB). After a reconnect or a `reset`, it is rebuilt from the new
+Each peer keeps a **mirror**: a W x H x 3 byte copy of the canvas, where
+W and H are the canvas width and height that `/api/config` reports (2560 x
+1440 since December 2026, 1920 x 1080 before). Both peers read them from
+the same server, so they agree; regions and positions (section 11) are
+canvas coordinates and do not depend on the size otherwise. The mirror
+starts from the `snapshot` event of `/api/events` (a PNG) and is updated by
+every `px` event (6-byte entries: a 3-byte index `y * W + x` and RGB). After a reconnect or a `reset`, it is rebuilt from the new
 snapshot. Both events carry exact 24-bit colours, so the channel loses no
 colour information.
 
@@ -194,13 +198,13 @@ has may produce no event, and a frame can also be read from a snapshot.
 
 | Quantity | Value | Consequence |
 |---|---|---|
-| Rate limit per sending /64 | 100 px/s, burst 500 | Sustained rate R = 95 px/s by default, 5% below the limit. |
+| Rate limit per sending /64 | 750 px/s, burst 3,000 (100 and 500 until December 2026) | Sustained rate R = 95 px/s by default; at most 95% of the limit. |
 | Viewer update interval | 100 ms | Defines the iteration: the **tick**. |
-| Global rate limit | 20,000 px/s | Not reached by one transfer. |
+| Global rate limit | 150,000 px/s (20,000 until December 2026) | Not reached by one transfer. |
 
 **Sender iteration.** Every 100 ms tick, the sender may send its accumulated
 budget: R x 0.1 s = 9.5 pixels on average. A token counter carries the
-fraction over to the next tick. Version 1 does not use the burst of 500.
+fraction over to the next tick. Version 1 does not use the burst.
 Within a tick, pixels go out in this order of priority:
 
 1. Repairs of its own pixels that are missing or painted over (section 15).
@@ -321,9 +325,11 @@ read, however often it is repaired. Guards usually cover only part of the
 canvas, so the initiator can choose a region that is not guarded.
 
 **Candidates.** The region is one of 13 candidates, in this order of
-preference: the whole canvas; 4 horizontal bands of 1920 x 270 (y = 0, 270,
-540, 810); 8 vertical strips of 240 x 1080 (x = 0, 240, ..., 1680). Each has
-at least the minimum of 131,072 pixels.
+preference: the whole canvas; 4 horizontal bands of W x H/4; 8 vertical
+strips of W/8 x H. On the 2560 x 1440 canvas these are bands of 2560 x 360
+(y = 0, 360, 720, 1080) and strips of 320 x 1440 (x = 0, 320, ..., 2240);
+on the 1920 x 1080 canvas, bands of 1920 x 270 and strips of 240 x 1080.
+Each has at least the minimum of 131,072 pixels.
 
 **Guard test (initiator).** Before HELLO, the initiator paints 12 test
 pixels at random places in each cell of an 8 x 4 grid (the strips crossed
@@ -709,7 +715,7 @@ control characters and a leading dot. If the name is empty, it uses
 | Constant | Value |
 |---|---|
 | Frame size N | 64 px (192 bytes) |
-| Sending rate R | 95 px/s (at most 100) |
+| Sending rate R | 95 px/s (at most 95% of the server's limit per /64) |
 | Tick | 100 ms |
 | Send window W, receiver look-ahead | 128 frames |
 | Position reuse exclusion U | 16,384 positions (256 frames) |
@@ -762,8 +768,8 @@ all, which is why the initiator tests the canvas first (section 11.4).
 ## 22. Test vectors
 
 Position generator, a seed file containing `example seed` (with or
-without a final newline), whole-canvas region (0, 0, 1920,
-1080), bootstrap stream:
+without a final newline), region (0, 0, 1920, 1080), the whole canvas when
+these vectors were made, bootstrap stream:
 
 ```
 K_boot = 6bda6d73174c51e2eeaa27264b2ebd61408e9e61c87a8bfb7218739e9ca74095
@@ -831,7 +837,9 @@ tag `3f36ab4cfc50bdd15672203f66537b72`.
   (section 9.4) is unknown; the operators may be able to say.
 - **Server changes.** The 100 ms interval and the rate limits were measured
   or read on 12 December 2026; on 13 December the global limit had risen
-  from 20,000 to 60,000 px/s. `pixeltransfer.py` reads `/api/config` at
-  startup: it takes the address prefix from it, refuses a canvas of another
-  size, and stays 5% below the server's rate limit. The update interval is
+  from 20,000 to 60,000 px/s. On 18 December the canvas had grown to
+  2560 x 1440, and the limits to 750 px/s per /64 (burst 3,000) and
+  150,000 px/s. `pixeltransfer.py` reads `/api/config` at startup: it takes
+  the address prefix and the canvas size from it, and stays 5% below the
+  server's rate limit. The update interval is
   not published there and is not checked.

@@ -27,7 +27,7 @@
 ##    gives the pixel's current colour; `MorseDecoder.restart()` takes it
 ##    over without timing it, because it is unknown since when the pixel has
 ##    had that colour. Each `px` event is a batch of 6-byte
-##    entries: a 3-byte pixel index `y * 1920 + x` and the RGB colour. Only
+##    entries: a 3-byte pixel index `y * WIDTH + x` and the RGB colour. Only
 ##    entries for the watched pixel are kept, timed by their arrival.
 ## 3. The main loop passes each colour change to `MorseDecoder.change()` and
 ##    calls `MorseDecoder.tick()` about every 50 ms, so that character, word
@@ -56,6 +56,8 @@
 
 import argparse
 import base64
+import http.client
+import json
 import math
 import queue
 import statistics
@@ -70,8 +72,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Pixelpings server URL.
-WIDTH = 1920  ##< Canvas width in pixels.
-HEIGHT = 1080  ##< Canvas height in pixels.
+
+## The canvas size: the defaults below are replaced at start by the size the
+## server reports in `/api/config` (see `find_canvas_size()`).
+WIDTH = 2560
+## Canvas height in pixels; see WIDTH.
+HEIGHT = 1440
+MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
+CONFIG_TIMEOUT_S = 15  ##< Timeout for reading `/api/config`, in seconds.
 DEFAULT_X = 1489  ##< Default pixel column, as in pixelmorsesender.py.
 DEFAULT_Y = 383  ##< Default pixel row, as in pixelmorsesender.py.
 DEFAULT_WPM = 3.0  ##< Default starting speed, as in pixelmorsesender.py.
@@ -459,6 +467,46 @@ class StatusLine:
             self.shown = line
 
 
+def canvas_size(server: str) -> tuple[int, int]:
+    """Ask the server for the size of its canvas.
+
+    @param server Server base URL.
+    @return `(width, height)` from `/api/config`.
+    @throws OSError If the server cannot be reached.
+    @throws ValueError If the answer holds no usable size.
+    """
+    url = server.rstrip("/") + "/api/config"
+    with urllib.request.urlopen(url, timeout=CONFIG_TIMEOUT_S) as response:
+        config = json.load(response)
+    width, height = config.get("width"), config.get("height")
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
+        raise ValueError(f"no usable canvas size in {url}")
+    return width, height
+
+
+def use_canvas_size(width: int, height: int) -> None:
+    """Set the canvas size the script works with.
+
+    @param width Canvas width in pixels.
+    @param height Canvas height in pixels.
+    """
+    global WIDTH, HEIGHT  # pylint: disable=global-statement
+    WIDTH, HEIGHT = width, height
+
+
+def find_canvas_size(server: str) -> None:
+    """Use the server's canvas size, or keep the default if it is unknown.
+
+    @param server Server base URL.
+    """
+    try:
+        use_canvas_size(*canvas_size(server))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f"Warning: could not read the canvas size from {server} ({exc}); "
+              f"assuming {WIDTH}x{HEIGHT}.", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse command-line options and receive until interrupted.
 
@@ -493,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         help=f"server URL (default: {DEFAULT_SERVER})",
     )
     args = parser.parse_args(argv)
+    find_canvas_size(args.server)
     if not (0 <= args.x < WIDTH and 0 <= args.y < HEIGHT):
         parser.error(f"pixel must be within the {WIDTH}x{HEIGHT} canvas")
     if not math.isfinite(args.wpm) or args.wpm <= 0:

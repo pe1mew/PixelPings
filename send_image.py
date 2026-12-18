@@ -27,8 +27,10 @@
 ##    to the number of visible pixels.
 ## 5. `batches()` groups addresses into chunks of at most 500. For each chunk,
 ##    `send_addresses()` starts `fping` with IPv6 mode, one ping per address,
-##    a 10 ms interval, and a 100 ms timeout. The progress bar is updated after
-##    each chunk and reports submitted addresses, not successful replies.
+##    an interval that keeps it at `--rate` pings per second (default 100, at
+##    most the server's limit per /64 from `/api/config`), and a 100 ms
+##    timeout. The progress bar is updated after each chunk and reports
+##    submitted addresses, not successful replies.
 ## 6. The script prints the total submitted count. Batches that `fping` marks
 ##    unreachable are summarized as a warning; other nonzero exit statuses
 ##    and input or process errors are reported as command-line errors.
@@ -57,7 +59,7 @@ from PIL import Image
 PREFIX = "2001:678:ed0:1225"  ##< IPv6 address prefix used by Pixelpings.
 
 ## The canvas size: the defaults below are replaced at start by the size the
-## server reports in `/api/config` (see `find_canvas_size()`).
+## server reports in `/api/config` (see `find_server_settings()`).
 WIDTH = 2560
 ## Canvas height in pixels; see WIDTH.
 HEIGHT = 1440
@@ -65,7 +67,13 @@ MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Server asked for the canvas size.
 FETCH_TIMEOUT_S = 15  ##< Timeout for reading the canvas size, in seconds.
 BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
-PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
+
+## The server's rate limit per sending /64, in pixels per second; replaced at
+## start by the `rate` in `/api/config`.
+MAX_RATE = 750
+DEFAULT_RATE = 100  ##< Default pixels per second.
+MAX_SERVER_RATE = 100000  ##< Largest rate limit accepted from the server.
+MIN_INTERVAL_MS = 1.0  ##< Shortest interval fping accepts without root, in milliseconds.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
 
 
@@ -81,44 +89,65 @@ def pixel_address(x: int, y: int, rgb: tuple[int, int, int]) -> str:
     return f"{PREFIX}:{x}:{y}:{red:02x}{green:02x}:{blue:02x}00"
 
 
-def canvas_size(server: str) -> tuple[int, int]:
-    """Ask the server for the size of its canvas.
+def server_settings(server: str) -> tuple[int, int, int | None]:
+    """Ask the server for the size of its canvas and its rate limit.
 
     @param server Server base URL.
-    @return `(width, height)` from `/api/config`.
+    @return `(width, height, rate)` from `/api/config`; the rate limit per
+            /64 in pixels per second is None if the answer does not hold one.
     @throws OSError If the server cannot be reached.
     @throws ValueError If the answer holds no usable size.
     """
     url = server.rstrip("/") + "/api/config"
     with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_S) as response:
         config = json.load(response)
-    width, height = config.get("width"), config.get("height")
+    width, height, rate = config.get("width"), config.get("height"), config.get("rate")
     if not (isinstance(width, int) and isinstance(height, int)
             and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
         raise ValueError(f"no usable canvas size in {url}")
-    return width, height
+    if not (isinstance(rate, int) and 0 < rate <= MAX_SERVER_RATE):
+        rate = None
+    return width, height, rate
 
 
-def use_canvas_size(width: int, height: int) -> None:
-    """Set the canvas size that placement and addresses are checked against.
+def use_canvas_size(width: int, height: int, rate: int | None = None) -> None:
+    """Set the canvas size and rate limit the script works with.
 
     @param width Canvas width in pixels.
     @param height Canvas height in pixels.
+    @param rate Rate limit per /64 in pixels per second; None keeps the
+           current one.
     """
-    global WIDTH, HEIGHT  # pylint: disable=global-statement
+    global WIDTH, HEIGHT, MAX_RATE  # pylint: disable=global-statement
     WIDTH, HEIGHT = width, height
+    if rate is not None:
+        MAX_RATE = rate
 
 
-def find_canvas_size(server: str) -> None:
-    """Use the server's canvas size, or keep the default if it is unknown.
+def find_server_settings(server: str) -> None:
+    """Use the server's canvas size and rate limit, or keep the defaults.
 
     @param server Server base URL.
     """
     try:
-        use_canvas_size(*canvas_size(server))
+        use_canvas_size(*server_settings(server))
     except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f"Warning: could not read the canvas size from {server} ({exc}); "
-              f"assuming {WIDTH}x{HEIGHT}.", file=sys.stderr)
+              f"assuming {WIDTH}x{HEIGHT} and {MAX_RATE} pixels per second "
+              "per /64.", file=sys.stderr)
+
+
+def ping_interval_ms(rate: float) -> float:
+    """Return the fping interval that keeps the pings at or below a rate.
+
+    fping 5 accepts fractional intervals. The interval is a minimum: in
+    practice fping sends somewhat slower at high rates.
+
+    @param rate Pixels per second.
+    @return Milliseconds between two pings, rounded up to whole
+            microseconds, at least MIN_INTERVAL_MS.
+    """
+    return max(MIN_INTERVAL_MS, math.ceil(1_000_000 / rate) / 1000)
 
 
 def validate_placement(x: int, y: int, width: int, height: int) -> None:
@@ -301,12 +330,14 @@ def send_addresses(
     addresses: Iterable[str],
     fping: str,
     total_pixels: int | None = None,
+    rate: float = DEFAULT_RATE,
 ) -> tuple[int, int]:
     """Submit pixel addresses to fping in batches.
 
     @param addresses Iterable of encoded Pixelpings IPv6 addresses.
     @param fping Path to the fping executable.
     @param total_pixels Optional total used to display a progress bar.
+    @param rate Most pixels per second.
     @return A pair containing the number submitted and the number of batches
             fping marked unreachable.
     @throws OSError If the fping process cannot be started.
@@ -319,7 +350,7 @@ def send_addresses(
         "--ipv6",
         "--quiet",
         "--count=1",
-        f"--interval={PING_INTERVAL_MS}",
+        f"--interval={ping_interval_ms(rate):g}",
         f"--timeout={PING_TIMEOUT_MS}",
     ]
 
@@ -392,14 +423,27 @@ def main(argv: list[str] | None = None) -> int:
         "--server",
         default=DEFAULT_SERVER,
         metavar="URL",
-        help=f"server to ask for the canvas size (default: {DEFAULT_SERVER})",
+        help="server to ask for the canvas size and rate limit "
+        f"(default: {DEFAULT_SERVER})",
+    )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_RATE,
+        metavar="PIXELS",
+        help="most pixels per second, at most the server's limit per /64 from "
+        f"/api/config (default: {DEFAULT_RATE})",
     )
     args = parser.parse_args(argv)
+    if not (math.isfinite(args.rate) and args.rate > 0):
+        parser.error("rate must be a number greater than zero")
 
     fping = shutil.which(args.fping)
     if fping is None:
         parser.error(f"cannot find fping executable: {args.fping}")
-    find_canvas_size(args.server)
+    find_server_settings(args.server)
+    if args.rate > MAX_RATE:
+        parser.error(f"rate must be at most {MAX_RATE}, the server's limit per /64")
 
     try:
         with Image.open(args.image) as source:
@@ -445,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
             addresses,
             fping,
             total_pixels=total_pixels,
+            rate=args.rate,
         )
     except OSError as exc:
         parser.error(f"could not run fping: {exc}")

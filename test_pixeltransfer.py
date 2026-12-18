@@ -204,7 +204,7 @@ class TransferSetup:
 
     def __init__(self, files: dict[str, bytes], wrong_key: bool = False,
                  existing: dict[str, bytes] | None = None,
-                 region: object = (0, 0, pt.WIDTH, pt.HEIGHT),
+                 region: object = pt.WHOLE_CANVAS,
                  listen_region: object = None, encrypt: bool = False,
                  listen_encrypt: bool = False) -> None:
         """Create the folders and keys, then the two peers.
@@ -212,8 +212,9 @@ class TransferSetup:
         @param files File name -> contents, written to the sender folder and sent.
         @param wrong_key If True, the receiver expects a different sender key.
         @param existing File name -> contents, written to the receiver folder first.
-        @param region Canvas region (x, y, width, height) of the sender, or
-               None to let the sender choose one.
+        @param region Canvas region (x, y, width, height) of the sender,
+               pt.WHOLE_CANVAS for the whole canvas, or None to let the
+               sender choose one.
         @param listen_region Region of the receiver; None means the same as
                `region`.
         @param encrypt If True, the sender asks for an encrypted connection.
@@ -298,7 +299,8 @@ class PositionTests(unittest.TestCase):
                 (631, 630), (1009, 956), (69, 41)],
         }
         for direction, points in expected.items():
-            stream = pt.PositionStream(key, direction, (0, 0, pt.WIDTH, pt.HEIGHT))
+            # The spec's vectors are for the region 0,0,1920,1080.
+            stream = pt.PositionStream(key, direction, (0, 0, 1920, 1080))
             got = [divmod(stream.next_position(), pt.WIDTH)[::-1] for _ in range(8)]
             self.assertEqual(got, points)
 
@@ -325,7 +327,7 @@ class PositionTests(unittest.TestCase):
         """check_region() accepts the whole canvas and refuses too small or outside regions."""
         self.assertIsNone(pt.check_region((0, 0, pt.WIDTH, pt.HEIGHT)))
         self.assertIsNotNone(pt.check_region((0, 0, 100, 100)))
-        self.assertIsNotNone(pt.check_region((1800, 0, 400, 400)))
+        self.assertIsNotNone(pt.check_region((pt.WIDTH - 200, 0, 400, 400)))
 
 
 class FrameTests(unittest.TestCase):
@@ -663,27 +665,31 @@ class SimulatedTransferTests(unittest.TestCase):
 
     def test_sender_picks_the_unguarded_strip(self) -> None:
         """The sender chooses the strip that is not guarded, and the receiver follows."""
-        # Everything left of x = 1680 is painted back at once, so a frame
-        # there can never be read; only the right-hand strip is usable.
+        # Everything left of the last strip is painted back at once, so a
+        # frame there can never be read; only the right-hand strip is usable.
+        width = pt.WIDTH // pt.GRID_COLUMNS
+        left = pt.WIDTH - width
         data = os.urandom(3000)
         setup = TransferSetup({"auto.bin": data}, region=None)
         self.addCleanup(setup.close)
-        setup.run(FakeCanvas(5, guard_rect=(0, 0, 1680, pt.HEIGHT)), 600)
-        strip = (1680, 0, 240, pt.HEIGHT)
+        setup.run(FakeCanvas(5, guard_rect=(0, 0, left, pt.HEIGHT)), 600)
+        strip = (left, 0, width, pt.HEIGHT)
         self.assertEqual(setup.sender.exit_code, 0, setup.logs)
         self.assertEqual(setup.sender.region, strip)
         self.assertEqual(setup.receiver.region, strip)
         self.assertEqual((setup.target / "auto.bin").read_bytes(), data)
-        self.assertTrue(any("using region 1680,0,240,1080" in line for line in setup.logs),
-                        setup.logs)
+        self.assertTrue(any(f"using region {pt.region_text(strip)}" in line
+                            for line in setup.logs), setup.logs)
 
     def test_sender_picks_a_band(self) -> None:
         """The sender chooses the horizontal band that is not guarded."""
         data = os.urandom(1000)
         setup = TransferSetup({"band.bin": data}, region=None)
         self.addCleanup(setup.close)
-        setup.run(FakeCanvas(6, guard_rect=(0, 0, pt.WIDTH, 810)), 600)
-        self.assertEqual(setup.sender.region, (0, 810, pt.WIDTH, 270), setup.logs)
+        band = pt.HEIGHT // pt.GRID_ROWS
+        top = pt.HEIGHT - band
+        setup.run(FakeCanvas(6, guard_rect=(0, 0, pt.WIDTH, top)), 600)
+        self.assertEqual(setup.sender.region, (0, top, pt.WIDTH, band), setup.logs)
         self.assertEqual((setup.target / "band.bin").read_bytes(), data)
 
     def test_quiet_canvas_uses_the_whole_canvas(self) -> None:
@@ -694,6 +700,26 @@ class SimulatedTransferTests(unittest.TestCase):
         setup.run(FakeCanvas(8), 600)
         self.assertEqual(setup.sender.region, (0, 0, pt.WIDTH, pt.HEIGHT))
         self.assertEqual((setup.target / "quiet.bin").read_bytes(), data)
+
+    def test_transfer_on_another_canvas_size(self) -> None:
+        """After use_canvas_size(), peers and canvas work on that size, region chosen or not."""
+        self.addCleanup(pt.use_canvas_size, pt.WIDTH, pt.HEIGHT)
+        pt.use_canvas_size(1920, 1080)
+        self.assertEqual(pt.PIXELS, 1920 * 1080)
+        for region in (pt.WHOLE_CANVAS, None):
+            data = os.urandom(800)
+            setup = TransferSetup({"old.bin": data}, region=region)
+            self.addCleanup(setup.close)
+            setup.run(FakeCanvas(9), 600)
+            self.assertEqual(setup.sender.region, (0, 0, 1920, 1080), setup.logs)
+            self.assertEqual((setup.target / "old.bin").read_bytes(), data)
+
+    def test_unusable_canvas_sizes_are_refused(self) -> None:
+        """use_canvas_size() refuses sizes that are not positive whole numbers."""
+        for width, height in ((0, 1080), (1920, None), ("1920", 1080), (100000, 10)):
+            with self.assertRaises(ValueError):
+                pt.use_canvas_size(width, height)
+        self.assertEqual(pt.PIXELS, pt.WIDTH * pt.HEIGHT)
 
     def test_listener_with_a_fixed_region_ignores_other_regions(self) -> None:
         """A receiver with a fixed region does not see a sender that uses another region."""

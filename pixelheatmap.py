@@ -12,7 +12,7 @@
 ## 1. `main()` parses the options and calls `record()`, which reads the
 ##    Server-Sent Events stream at `<server>/api/events` until the time is
 ##    up or Ctrl-C is pressed. Each `px` event is a batch of 6-byte entries:
-##    a 3-byte pixel index `y * 1920 + x` and the RGB colour. `record()` adds
+##    a 3-byte pixel index `y * WIDTH + x` and the RGB colour. `record()` adds
 ##    one to the pixel's counter for every entry, so repainting a pixel in
 ##    the same colour counts too. After a connection error or a `reset` it
 ##    reconnects and keeps counting.
@@ -41,6 +41,8 @@
 
 import argparse
 import base64
+import http.client
+import json
 import math
 import struct
 import sys
@@ -51,8 +53,14 @@ from array import array
 from pathlib import Path
 
 DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Pixelpings server URL.
-WIDTH = 1920  ##< Canvas width in pixels.
-HEIGHT = 1080  ##< Canvas height in pixels.
+
+## The canvas size: the defaults below are replaced at start by the size the
+## server reports in `/api/config` (see `find_canvas_size()`).
+WIDTH = 2560
+## Canvas height in pixels; see WIDTH.
+HEIGHT = 1440
+MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
+CONFIG_TIMEOUT_S = 15  ##< Timeout for reading `/api/config`, in seconds.
 DEFAULT_MINUTES = 30.0  ##< Default recording time in minutes.
 DEFAULT_TOP = 10  ##< Default number of quiet pixels to list.
 DEFAULT_SEPARATION = 50  ##< Default minimum distance between listed pixels.
@@ -311,6 +319,46 @@ def write_png(path: Path, rows: list[bytes], width: int, height: int) -> None:
     )
 
 
+def canvas_size(server: str) -> tuple[int, int]:
+    """Ask the server for the size of its canvas.
+
+    @param server Server base URL.
+    @return `(width, height)` from `/api/config`.
+    @throws OSError If the server cannot be reached.
+    @throws ValueError If the answer holds no usable size.
+    """
+    url = server.rstrip("/") + "/api/config"
+    with urllib.request.urlopen(url, timeout=CONFIG_TIMEOUT_S) as response:
+        config = json.load(response)
+    width, height = config.get("width"), config.get("height")
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
+        raise ValueError(f"no usable canvas size in {url}")
+    return width, height
+
+
+def use_canvas_size(width: int, height: int) -> None:
+    """Set the canvas size the script works with.
+
+    @param width Canvas width in pixels.
+    @param height Canvas height in pixels.
+    """
+    global WIDTH, HEIGHT  # pylint: disable=global-statement
+    WIDTH, HEIGHT = width, height
+
+
+def find_canvas_size(server: str) -> None:
+    """Use the server's canvas size, or keep the default if it is unknown.
+
+    @param server Server base URL.
+    """
+    try:
+        use_canvas_size(*canvas_size(server))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f"Warning: could not read the canvas size from {server} ({exc}); "
+              f"assuming {WIDTH}x{HEIGHT}.", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse command-line options, record, and report.
 
@@ -348,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.separation < 0:
         parser.error("separation must be zero or greater")
     output = args.output or Path(time.strftime("heatmap-%Y%m%d-%H%M.png"))
+    find_canvas_size(args.server)
 
     counts = array("I", bytes(4 * WIDTH * HEIGHT))
     print(

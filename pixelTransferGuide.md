@@ -66,7 +66,8 @@ Phase 2 (`--encrypt`) also encrypts and authenticates every frame.
 
 ### 2.1 The canvas as a shared medium
 
-The canvas is 1920 x 1080 pixels. To paint a pixel, you ping the IPv6
+The canvas is 2560 x 1440 pixels (1920 x 1080 until December 2026; the
+tool reads the size from the server). To paint a pixel, you ping the IPv6
 address `2001:678:ed0:1225:X:Y:RRGG:BB00`, where X and Y are the position
 in decimal digits and RRGGBB is the colour in hex. The server paints the
 pixel and publishes the change to everyone watching, in batches every
@@ -75,9 +76,11 @@ first gets a snapshot of the whole canvas.
 
 Two limits matter:
 
-- **100 pixels per second per sending /64 network**, with a burst of 500.
-  Pings above that are dropped silently. Both parties therefore need their
-  own /64, and the tool sends at 95 pixels per second to stay below it.
+- **750 pixels per second per sending /64 network**, with a burst of
+  3,000 (100 and 500 until December 2026). Pings above that are dropped
+  silently. Both parties therefore need their own /64. The tool sends at
+  95 pixels per second by default, and never above 95% of the limit: a /64
+  that sends a lot is blocked for a while (section 9).
 - **Updates arrive every 100 ms.** The tool works in ticks of 100 ms: each
   tick it paints the pixels the rate allows and reads the latest batch.
 
@@ -194,8 +197,10 @@ for 2 seconds more. A test pixel is **bad** if it never appeared, or if it
 appeared and was then changed. It then compares 13 candidate regions:
 
 - the whole canvas,
-- 4 horizontal bands of 1920 x 270,
-- 8 vertical strips of 240 x 1080.
+- 4 horizontal bands of the full width and a quarter of the height (2560 x
+  360 on the current canvas),
+- 8 vertical strips of an eighth of the width and the full height (320 x
+  1440).
 
 Each region scores the share of bad test pixels in its cells. The sender
 takes the region with the lowest score, but prefers a larger one if it is
@@ -487,7 +492,7 @@ receives. To send the other way, swap the commands and the keys.
 | `--key FILE` | `~/.pixelpings/id_ed25519` | Own private key. |
 | `--peer-key FILE` | required | The other party's public key; the only key accepted. |
 | `--region auto` or `X,Y,W,H` | `auto` | Region of the canvas to use. `auto`: the sender tests the canvas and chooses, the receiver finds it. A fixed region must be the same on both sides and have at least 131,072 pixels. |
-| `--rate N` | 95 | Pixels per second, at most 100. The tool stays 5% below the server's published limit. |
+| `--rate N` | 95 | Pixels per second. The tool sends at most 95% of the server's published limit per /64, which it reads from `/api/config` (750 in December 2026, 100 before). |
 | `--repairs N` | 2 | Repaints per wrong pixel before a frame is left to be resent (0 to 20). Only matters on the side that sends data. |
 | `-v`, `--verbose` | off | Report every lost frame and why, and the guard test's map. |
 | `--server URL` | `https://pixelpings.ffmuc.net` | Server to use. |
@@ -665,8 +670,11 @@ seconds. Resent frames,
 repairs and the receiver's ACKs take their share too; live, 90% of the
 theoretical speed has been reached on an unguarded region.
 
-**Why not faster?** The server accepts 100 pixels per second per /64, and
-publishes changes every 100 ms. Morse code over one pixel, for comparison,
+**Why not faster?** The server publishes changes every 100 ms, and until
+December 2026 it accepted 100 pixels per second per /64; the default of 95
+comes from that. It now accepts 750, so `--rate` can be raised, but a /64
+that sends a lot is blocked (below), and how the blocks behave at the new
+limit has not been measured. Morse code over one pixel, for comparison,
 carries about 0.5 bytes per second; this method is about 500 times faster.
 
 **Blocked /64.** On the live server, long transfers from one /64 have
@@ -680,7 +688,7 @@ with `--source` avoids the wait.
 
 **Guards.** On a day when most of the canvas is guarded, only part of it
 is usable, and the guard test picks that part. A region of 240 x 1080
-pixels still has room for the 256 frames of positions that must not
+pixels (a strip of the old canvas) still has room for the 256 frames of positions that must not
 overlap, so a narrow strip costs no speed.
 
 ## 10. Security and privacy
@@ -743,6 +751,7 @@ Details are in the readme's
 | 5 kB encrypted, two /64s on one host, automatic region, 50 px/s | Both sides reported an encrypted connection; intact in 41 s, 121 bytes/s (97% of the maximum at that rate, 30 chunks of 167 bytes), no frames resent. |
 | 100 kB encrypted, two /64s on one host, automatic region, 50 px/s | Not finished: paused at 158 of 599 chunks to let the sender's /64 rest. Run 1 got 139 chunks before a block; run 2 resumed there, encrypted, and was blocked after about a minute (see the escalating blocks below). |
 | 100 kB between two /64s on one host, automatic region, 50 px/s | Intact after three runs, both parties on one host, each with `--source` on its own /64. The sender's /64 was blocked twice, at 103 and at 324 of 572 chunks; each time the run resumed once it was clear again, 8 to 12 minutes later. The last run sent 248 chunks with only 4 resends, and the SHA-256 hash matched. |
+| 3 kB encrypted, two /64s on one host, automatic region, 95 px/s, on the 2560 x 1440 canvas | The guard test chose the bottom band, 0,1080,2560,360, which the old canvas did not have (8% bad, whole canvas 24%); intact in 33 s, 90 bytes/s. 25 of 51 frames were resent, almost all because pixels were painted over: the canvas was far busier than before. |
 
 **What the damage is.** While pixels got through, nearly every wrong pixel
 had appeared and was then painted over; very few were lost on the way. On
