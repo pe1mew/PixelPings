@@ -2,7 +2,8 @@
 ## @file keep_image.py
 ## @brief Paint an image on the Pixelpings IPv6 canvas and keep it there.
 ##
-## @details The script resizes an input image to fit the 1920x1080 canvas,
+## @details The script resizes an input image to fit the canvas (its size is
+## read from the server at start, 2560x1440 at the time of writing),
 ## converts visible pixels to IPv6 ping addresses, and submits them using
 ## `fping`. Transparent pixels are omitted. With `--live`, the script follows
 ## the server's live feed and repaints a pixel as soon as it is painted over;
@@ -70,6 +71,7 @@ import argparse
 import base64
 import http.client
 import ipaddress
+import json
 import math
 import queue
 import random
@@ -87,8 +89,13 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 PREFIX = "2001:678:ed0:1225"  ##< IPv6 address prefix used by Pixelpings.
-WIDTH = 1920  ##< Canvas width in pixels.
-HEIGHT = 1080  ##< Canvas height in pixels.
+
+## The canvas size: the defaults below are replaced at start by the size the
+## server reports in `/api/config` (see `find_canvas_size()`).
+WIDTH = 2560
+## Canvas height in pixels; see WIDTH.
+HEIGHT = 1440
+MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
 BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
 PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
@@ -106,6 +113,46 @@ WAR_WARN_S = 600.0  ##< Seconds between two repair-war warnings.
 ## Address flags in /proc/net/if_inet6 that make an address unsuitable as a
 ## source: temporary, DAD failed, deprecated, tentative.
 UNUSABLE_ADDRESS_FLAGS = 0x01 | 0x08 | 0x20 | 0x40
+
+
+def canvas_size(server: str) -> tuple[int, int]:
+    """Ask the server for the size of its canvas.
+
+    @param server Server base URL.
+    @return `(width, height)` from `/api/config`.
+    @throws OSError If the server cannot be reached.
+    @throws ValueError If the answer holds no usable size.
+    """
+    url = server.rstrip("/") + "/api/config"
+    with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_S) as response:
+        config = json.load(response)
+    width, height = config.get("width"), config.get("height")
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
+        raise ValueError(f"no usable canvas size in {url}")
+    return width, height
+
+
+def use_canvas_size(width: int, height: int) -> None:
+    """Set the canvas size that placement and addresses are checked against.
+
+    @param width Canvas width in pixels.
+    @param height Canvas height in pixels.
+    """
+    global WIDTH, HEIGHT  # pylint: disable=global-statement
+    WIDTH, HEIGHT = width, height
+
+
+def find_canvas_size(server: str) -> None:
+    """Use the server's canvas size, or keep the default if it is unknown.
+
+    @param server Server base URL.
+    """
+    try:
+        use_canvas_size(*canvas_size(server))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f"Warning: could not read the canvas size from {server} ({exc}); "
+              f"assuming {WIDTH}x{HEIGHT}.", file=sys.stderr)
 
 
 def interface_address(name: str, table: str | None = None) -> str:
@@ -363,19 +410,23 @@ def wrong_pixel_addresses(
     ]
 
 
-def decode_snapshot(png: bytes) -> bytes | None:
+def decode_snapshot(png: bytes) -> bytes:
     """Decode a live-feed canvas snapshot to RGB bytes.
 
     @param png Image of the whole canvas.
-    @return WIDTH * HEIGHT * 3 bytes, or None if the image is unusable.
+    @return WIDTH * HEIGHT * 3 bytes.
+    @throws ValueError If the image cannot be read, or has another size.
     """
     try:
         with Image.open(BytesIO(png)) as snapshot:
             if snapshot.size != (WIDTH, HEIGHT):
-                return None
+                width, height = snapshot.size
+                raise ValueError(
+                    f"snapshot is {width}x{height}, expected {WIDTH}x{HEIGHT}; "
+                    "the canvas size changed, restart the script")
             return snapshot.convert("RGB").tobytes()
-    except (OSError, ValueError):
-        return None
+    except OSError as exc:
+        raise ValueError(f"unreadable snapshot: {exc}") from exc
 
 
 def read_events(server: str, events: queue.Queue, stop: threading.Event) -> None:
@@ -412,11 +463,10 @@ def read_events(server: str, events: queue.Queue, stop: threading.Event) -> None
                             if event == "px":
                                 events.put(("px", payload))
                             else:
-                                rgb = decode_snapshot(payload)
-                                if rgb is None:
-                                    events.put(("error", "unusable snapshot"))
-                                else:
-                                    events.put(("snapshot", rgb))
+                                try:
+                                    events.put(("snapshot", decode_snapshot(payload)))
+                                except ValueError as exc:
+                                    events.put(("error", str(exc)))
                         event, data = "", []
             if not stop.is_set():
                 events.put(("error", "stream ended; reconnecting"))
@@ -880,7 +930,8 @@ def main(argv: list[str] | None = None) -> int:
         "--server",
         default=DEFAULT_SERVER,
         metavar="URL",
-        help=f"server for --live (default: {DEFAULT_SERVER})",
+        help="server for --live, and to ask for the canvas size "
+        f"(default: {DEFAULT_SERVER})",
     )
     parser.add_argument(
         "--canvas-url",
@@ -914,6 +965,7 @@ def main(argv: list[str] | None = None) -> int:
     fping = shutil.which(args.fping)
     if fping is None:
         parser.error(f"cannot find fping executable: {args.fping}")
+    find_canvas_size(args.server)
     try:
         sources: list[str | None] = resolve_sources(args.source) or [None]
     except ValueError as exc:

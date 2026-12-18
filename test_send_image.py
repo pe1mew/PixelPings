@@ -60,10 +60,10 @@ class SendImageTests(unittest.TestCase):
     def test_output_size_defaults_and_scales_to_available_canvas(self) -> None:
         """An image too large for the remaining canvas is scaled down to fit."""
         size, auto_scaled = send_image.output_size(
-            2000, 1000, None, None, 100, 100, 50
+            2000, 1000, None, None, 100, send_image.WIDTH - 1900, 50
         )
 
-        self.assertEqual(size, (1820, 910))
+        self.assertEqual(size, (1900, 950))
         self.assertTrue(auto_scaled)
 
     def test_output_size_applies_scale_percentage(self) -> None:
@@ -123,6 +123,23 @@ class SendImageTests(unittest.TestCase):
             len(run.call_args_list[1].kwargs["input"].splitlines()),
             1,
         )
+
+
+class CanvasSizeTests(unittest.TestCase):
+    """Tests for reading the canvas size from the server."""
+
+    def tearDown(self) -> None:
+        """Put the default canvas size back."""
+        send_image.use_canvas_size(2560, 1440)
+
+    def test_placement_follows_the_server_size(self) -> None:
+        """An image placed beyond the old 1920 x 1080 canvas fits the server's size."""
+        body = io.BytesIO(b'{"width":2560,"height":1440}')
+        with patch("send_image.urllib.request.urlopen", return_value=body):
+            send_image.find_canvas_size("https://example.invalid")
+        send_image.validate_placement(2000, 1200, 500, 200)
+        with self.assertRaises(ValueError):
+            send_image.validate_placement(2500, 0, 100, 1)
 
 
 if __name__ == "__main__":

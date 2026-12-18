@@ -1,7 +1,8 @@
 # Pixelpings experiments
 
-[Pixelpings](https://pixelpings.ffmuc.net/) is a shared 1920x1080 canvas
-that you paint by pinging IPv6 addresses. Each address encodes a pixel's
+[Pixelpings](https://pixelpings.ffmuc.net/) is a shared canvas that you
+paint by pinging IPv6 addresses. It was 1920x1080 pixels until December
+2026; since then it is 2560x1440 (see [below](#canvas-size)). Each address encodes a pixel's
 position and colour. Anyone watching the website sees the canvas change
 live.
 
@@ -168,6 +169,16 @@ To resize to 200x200 and send pixels in random order, add `--width 200
 `fping` may report targets as unreachable if no echo reply arrives within
 its 100 ms timeout, even though the requests were submitted.
 
+### Canvas size
+
+The server reports the canvas size in `/api/config`. `send_image.py` and
+`keep_image.py` read it at start, and check the placement and the size of
+the image against it. If the server cannot be reached, they warn and
+assume 2560x1440. `--server URL` chooses another server.
+
+The other tools (Morse, heatmap and file transfer) still assume the old
+1920x1080 canvas, and do not work on the current one.
+
 ## Keeping an image on the canvas
 
 Other people paint over your image. `keep_image.py` paints an image like
@@ -242,8 +253,8 @@ at a time; each time, every pixel was back within about a second.
 With `--canvas-url`, the script compares the image with a snapshot of the
 whole canvas, which it downloads before each pass. The Pixelpings server
 publishes one at `https://pixelpings.ffmuc.net/api/canvas.png`, a PNG of
-about 2 MB. Any URL serving an image of exactly 1920 x 1080 pixels will
-do, in any format Pillow reads.
+about 4 MB. Any URL serving an image of exactly the canvas size will do,
+in any format Pillow reads.
 
 1. The script paints the whole image once, in batches of up to 500 pixels,
    each sent by one `fping` run at 100 pings per second.
@@ -262,7 +273,8 @@ pass, up to `--interval` seconds; `--live` repairs it at once.
 
 ### Sending from several /64s
 
-The server limits each /64 to 100 pixels per second, with a burst of 500,
+The server limits each /64 to a number of pixels per second (750, with a
+burst of 3,000, in December 2026; 100 and 500 before),
 and may ignore a /64 for a while after heavy sending (see the
 [pixelTransfer guide](pixelTransferGuide.md#11-live-results)). On a host
 with more than one /64, `--source` chooses where the pings come from. These
@@ -318,7 +330,9 @@ shows how to give one host several /64s with VLANs and source routing.
 | `cannot find fping executable: fping` | fping is not installed. | `sudo apt install fping`, or give its path with `--fping`. |
 | `fping: cannot bind source address : Cannot assign requested address` | A `--source` address is not on this host. | Check the addresses with `ip -6 -br addr`. |
 | `interface NAME has no usable global IPv6 address` | The interface has no address in its /64, or is not there. | Check the interface; on a new VLAN, check that router advertisements arrive. |
-| `canvas snapshot is WxH, expected 1920x1080` | The URL serves a part of the canvas, or a scaled copy. | Use a URL that serves the whole canvas at full size. |
+| `canvas snapshot is WxH, expected WxH` | The URL serves a part of the canvas, or a scaled copy. | Use a URL that serves the whole canvas at full size. |
+| `Warning: live feed: snapshot is WxH, expected WxH; the canvas size changed, restart the script` | The server changed the canvas size while the script was running. | Stop the script and start it again. |
+| `Warning: could not read the canvas size from URL ...; assuming 2560x1440.` | `/api/config` could not be read. | Check the connection; placement is checked against the assumed size. |
 | Pings are submitted, but no pixel changes | The server ignores the /64 for a while, though it still answers the pings. | Add another /64 with `--source`, and let the blocked one rest for some hours. |
 | The same pixels are repaired in every pass, or the repair-war warning | Someone else keeps that area, or the snapshot is lossy. | Raise `--tolerance` for a JPEG snapshot; otherwise move the image to a quieter place. |
 
@@ -355,6 +369,18 @@ gap between them was 100.0 ms and 80% of gaps fell between 97.8 and
 **Conclusion:** viewers see every change rounded to a multiple of 100 ms.
 For anything that uses timing, such as Morse code, this update interval is
 the real limit, not the rate limit.
+
+**Since then:** on 18 December 2026 the server reported other settings:
+
+| Property | 12 December | 18 December |
+|---|---|---|
+| Canvas | 1920 x 1080 | 2560 x 1440 |
+| Rate limit per sending /64 | 100 pixels/s, burst 500 | 750 pixels/s, burst 3,000 |
+| Rate limit for the whole canvas | 20,000 pixels/s | 150,000 pixels/s |
+
+The canvas was also far busier: about 18,000 pixel changes per second,
+against 550 before. Many areas are now kept by other people's repair
+loops: a test pixel painted there was painted back within 0.05 to 0.35 s.
 
 ## Experiment 2: Morse code over one pixel
 

@@ -178,6 +178,50 @@ def test_image() -> Image.Image:
     return image
 
 
+class CanvasSizeTests(unittest.TestCase):
+    """Tests for reading the canvas size from the server."""
+
+    def tearDown(self) -> None:
+        """Put the default canvas size back."""
+        keep_image.use_canvas_size(2560, 1440)
+
+    def answer(self, body: bytes) -> io.BytesIO:
+        """Return a fake HTTP response.
+
+        @param body Response body.
+        @return A readable object that works as a context manager.
+        """
+        return io.BytesIO(body)
+
+    def test_size_comes_from_the_config(self) -> None:
+        """The width and height of /api/config become the canvas size."""
+        body = b'{"width":3000,"height":2000,"rate":750}'
+        with patch("keep_image.urllib.request.urlopen", return_value=self.answer(body)) as get:
+            keep_image.find_canvas_size("https://example.invalid/")
+        self.assertEqual(get.call_args[0][0], "https://example.invalid/api/config")
+        self.assertEqual((keep_image.WIDTH, keep_image.HEIGHT), (3000, 2000))
+
+    def test_unusable_answers_keep_the_default(self) -> None:
+        """A failed request or an answer without a size keeps 2560 x 1440, with a warning."""
+        for effect in (OSError("down"), self.answer(b'{"width":"wide"}'),
+                       self.answer(b"not json"), self.answer(b'{"width":0,"height":5}')):
+            errors = io.StringIO()
+            with patch("keep_image.urllib.request.urlopen", side_effect=[effect]), \
+                    redirect_stderr(errors):
+                keep_image.find_canvas_size("https://example.invalid")
+            self.assertEqual((keep_image.WIDTH, keep_image.HEIGHT), (2560, 1440))
+            self.assertIn("assuming 2560x1440", errors.getvalue())
+
+    def test_a_snapshot_of_another_size_is_explained(self) -> None:
+        """A snapshot of another size names both sizes."""
+        png = io.BytesIO()
+        Image.new("RGB", (1920, 1080)).save(png, "PNG")
+        with self.assertRaisesRegex(ValueError, "snapshot is 1920x1080, expected 2560x1440"):
+            keep_image.decode_snapshot(png.getvalue())
+        with self.assertRaisesRegex(ValueError, "unreadable snapshot"):
+            keep_image.decode_snapshot(b"no image")
+
+
 class LiveKeeperTests(unittest.TestCase):
     """Tests for LiveKeeper, which tracks the wrong pixels of the image in `--live` mode."""
 

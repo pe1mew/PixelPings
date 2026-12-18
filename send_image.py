@@ -2,7 +2,8 @@
 ## @file send_image.py
 ## @brief Send an image to the Pixelpings IPv6 canvas.
 ##
-## @details The script resizes an input image to fit the 1920x1080 canvas,
+## @details The script resizes an input image to fit the canvas (its size is
+## read from the server at start, 2560x1440 at the time of writing),
 ## converts visible pixels to IPv6 ping addresses, and submits them using
 ## `fping`. Transparent pixels are omitted.
 ##
@@ -40,19 +41,29 @@
 """Send an image to the Pixelpings IPv6 canvas."""
 
 import argparse
+import http.client
+import json
 import math
 import random
 import shutil
 import subprocess
 import sys
+import urllib.request
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from PIL import Image
 
 PREFIX = "2001:678:ed0:1225"  ##< IPv6 address prefix used by Pixelpings.
-WIDTH = 1920  ##< Canvas width in pixels.
-HEIGHT = 1080  ##< Canvas height in pixels.
+
+## The canvas size: the defaults below are replaced at start by the size the
+## server reports in `/api/config` (see `find_canvas_size()`).
+WIDTH = 2560
+## Canvas height in pixels; see WIDTH.
+HEIGHT = 1440
+MAX_SIDE = 4096  ##< Largest canvas side accepted from the server.
+DEFAULT_SERVER = "https://pixelpings.ffmuc.net"  ##< Server asked for the canvas size.
+FETCH_TIMEOUT_S = 15  ##< Timeout for reading the canvas size, in seconds.
 BATCH_SIZE = 500  ##< Number of pixel addresses submitted per fping process.
 PING_INTERVAL_MS = 10  ##< Minimum interval between pings, in milliseconds.
 PING_TIMEOUT_MS = 100  ##< fping response timeout, in milliseconds.
@@ -68,6 +79,46 @@ def pixel_address(x: int, y: int, rgb: tuple[int, int, int]) -> str:
     """
     red, green, blue = rgb
     return f"{PREFIX}:{x}:{y}:{red:02x}{green:02x}:{blue:02x}00"
+
+
+def canvas_size(server: str) -> tuple[int, int]:
+    """Ask the server for the size of its canvas.
+
+    @param server Server base URL.
+    @return `(width, height)` from `/api/config`.
+    @throws OSError If the server cannot be reached.
+    @throws ValueError If the answer holds no usable size.
+    """
+    url = server.rstrip("/") + "/api/config"
+    with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_S) as response:
+        config = json.load(response)
+    width, height = config.get("width"), config.get("height")
+    if not (isinstance(width, int) and isinstance(height, int)
+            and 0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE):
+        raise ValueError(f"no usable canvas size in {url}")
+    return width, height
+
+
+def use_canvas_size(width: int, height: int) -> None:
+    """Set the canvas size that placement and addresses are checked against.
+
+    @param width Canvas width in pixels.
+    @param height Canvas height in pixels.
+    """
+    global WIDTH, HEIGHT  # pylint: disable=global-statement
+    WIDTH, HEIGHT = width, height
+
+
+def find_canvas_size(server: str) -> None:
+    """Use the server's canvas size, or keep the default if it is unknown.
+
+    @param server Server base URL.
+    """
+    try:
+        use_canvas_size(*canvas_size(server))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        print(f"Warning: could not read the canvas size from {server} ({exc}); "
+              f"assuming {WIDTH}x{HEIGHT}.", file=sys.stderr)
 
 
 def validate_placement(x: int, y: int, width: int, height: int) -> None:
@@ -337,11 +388,18 @@ def main(argv: list[str] | None = None) -> int:
         default="fping",
         help="path to fping executable (default: fping)",
     )
+    parser.add_argument(
+        "--server",
+        default=DEFAULT_SERVER,
+        metavar="URL",
+        help=f"server to ask for the canvas size (default: {DEFAULT_SERVER})",
+    )
     args = parser.parse_args(argv)
 
     fping = shutil.which(args.fping)
     if fping is None:
         parser.error(f"cannot find fping executable: {args.fping}")
+    find_canvas_size(args.server)
 
     try:
         with Image.open(args.image) as source:
